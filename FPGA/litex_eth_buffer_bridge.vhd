@@ -46,8 +46,7 @@ entity litex_eth_buffer_bridge is
     ADD_RX_TIMESTAMP : boolean := false;
     -- RX ring buffer size in bytes. MUST be a power of two and >= 2048 so
     -- any single entry (max frame + trailer + header word) always fits.
-    -- 4096 = 4 lanes x 1024 x 8 bit = one block RAM per lane.
-    RX_RING_SIZE : integer := 4096
+    RX_RING_SIZE : integer := 2048
   );
   port (
     -- ================================================================

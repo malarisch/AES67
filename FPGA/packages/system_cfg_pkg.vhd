@@ -189,13 +189,13 @@ package system_cfg_pkg is
     );
     constant fourpins_32_tdm8_outputs : t_audio_cfg := (
         MAX_STREAMS => 32,
-        BUFFER_DEPTH => 256,
+        BUFFER_DEPTH => 128,
         CHANNELS => 32,
         TDM_PINS => 4,
         ADDA_CFG => tdm8_dac_config
     );
     constant eight_tdm8_inputs : t_audio_cfg := (
-        MAX_STREAMS => 4,
+        MAX_STREAMS => 8,
         BUFFER_DEPTH => 64,
         CHANNELS => 8,
         TDM_PINS => 1,
