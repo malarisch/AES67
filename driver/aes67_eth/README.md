@@ -59,7 +59,13 @@ register read-back at the header's address and refuses to bind on a mismatch
 Bind via a device-tree overlay (`dts/aes67-overlay.dts`): a `litex,spibone` SPI
 device with a child node `compatible = "aes67,eth"`, `reg = <0x90000000 0x20000>`.
 Wire `eth_buf_irq` to a GPIO and list it under `interrupts` of the child for
-interrupt-driven RX; otherwise the driver polls (`poll_ms`). The client exists
+interrupt-driven RX; otherwise the driver polls (`poll_ms`). The interrupt is
+level triggered (active low on the X32). Gateware whose `eth_buf_caps` has bit 0
+set is driven with one bus access per step (`rx_head`, `rx_pop`, `tx_send`) and
+the level event `rx_level`, so an interrupt needs no register access of its own;
+on older gateware the driver uses `rx_ready` / `rx_len` / `rx_ack`, `tx_len` plus
+the `ctrl` request pulse and the edge-latched `rx_ready` event (the probe log
+says which: "eth_buf frame handshake"). The client exists
 while the bus is online (`litex,online-at-probe`, or set from userspace after the
 FPGA configuration, see `../spibone/README.md`).
 

@@ -16,6 +16,7 @@
 #ifndef AES67_ETH_H
 #define AES67_ETH_H
 
+#include <linux/mutex.h>
 #include <linux/netdevice.h>
 #include <linux/ptp_clock_kernel.h>
 #include <linux/skbuff.h>
@@ -28,7 +29,11 @@
 #define AES67_CTRL_ETH_TX_REQUEST  BIT(3)   /* aes67_csr_ctrl: pulse to send TX */
 #define AES67_STATUS_ETH_LINK_UP   BIT(4)   /* aes67_csr_status: PHY link up    */
 #define AES67_STATUS_ETH_TX_DONE   BIT(7)   /* aes67_csr_status: last TX done   */
-#define AES67_EV_RX_READY          BIT(0)   /* eth_buf EventManager: RX ready   */
+#define AES67_EV_RX_READY          BIT(0)   /* eth_buf EventManager: RX ready (edge, latched) */
+#define AES67_EV_RX_LEVEL          BIT(1)   /* eth_buf EventManager: frame published (level)  */
+#define AES67_ETH_BUF_CAP_FAST     BIT(0)   /* eth_buf caps: rx_head, rx_pop, tx_send, rx_level */
+#define AES67_RX_HEAD_VALID        BIT(31)  /* eth_buf rx_head: a frame is published */
+#define AES67_RX_HEAD_LEN          0x7ffu   /* eth_buf rx_head: its length (bytes)   */
 #define AES67_WC_CTRL_SET          BIT(0)   /* wallclock_ctrl: load out regs    */
 #define AES67_WC_CTRL_PHASEJUMP    BIT(1)   /* wallclock_ctrl: add signed delta */
 #define AES67_SYSCFG_PTP_IN_SW     BIT(0)   /* system_cfg_flags: software PTP   */
@@ -78,6 +83,8 @@ struct aes67_priv {
 	struct work_struct       tx_work;
 	struct delayed_work      poll_work;
 	int                      irq;
+	/* RX is drained by the IRQ thread and by the poll worker: one at a time */
+	struct mutex             rx_lock;
 
 	/* Scratch buffer for one RX frame (payload + FCS + timestamp trailer). */
 	u8 rx_buf[AES67_MAX_FRAME + AES67_FCS_LEN + AES67_RX_TS_TRAILER_LEN];
@@ -94,6 +101,9 @@ struct aes67_priv {
 	spinlock_t            tx_ts_lock;
 	bool                  hwts_tx_on;
 	bool                  hwts_rx_on;
+	/* RX: stamp every frame (HWTSTAMP_FILTER_ALL) instead of only PTP event
+	 * messages. A stamp costs a read of the wallclock seconds. */
+	bool                  hwts_rx_all;
 
 	/* Gateware build configuration (system_cfg_flags), read at probe. */
 	u32                   syscfg_flags;
@@ -116,6 +126,11 @@ struct aes67_priv {
 	 * packed gateware (4 payload bytes per word, little-endian lanes),
 	 * false on legacy bitstreams (1 byte per word). */
 	bool                  buf_packed;
+	/* eth_buf with the single-access frame handshake (caps bit 0): rx_head
+	 * (valid + length), rx_pop, tx_send and a level interrupt. Without it
+	 * the driver uses rx_ready / rx_len / rx_ack, tx_len + the ctrl request
+	 * pulse and the edge-latched interrupt. */
+	bool                  fast;
 
 };
 
@@ -129,6 +144,9 @@ int  aes67_wb_read_locked(struct aes67_priv *p, u32 addr, u32 *val);
 int  aes67_wb_write_locked(struct aes67_priv *p, u32 addr, u32 val);
 int  aes67_wb_read(struct aes67_priv *p, u32 addr, u32 *val);
 int  aes67_wb_write(struct aes67_priv *p, u32 addr, u32 val);
+/* `n` consecutive registers in one bus transaction (bus lock held). */
+int  aes67_wb_read_words_locked(struct aes67_priv *p, u32 addr, u32 *words,
+				unsigned int n);
 
 /* Burst variants for the frame hot paths (bus lock held). Each moves `n`
  * consecutive 32-bit words (eth_buf stores one byte per word) with the spibone
@@ -153,9 +171,11 @@ int  aes67_wb_read_burst_packed_locked(struct aes67_priv *p, u32 addr,
 int  aes67_phc_register(struct aes67_priv *p);
 void aes67_phc_unregister(struct aes67_priv *p);
 /* Reconstruct a full 64-bit ns timestamp from a captured (4-bit sec, 30-bit ns)
- * pair by reading the live wallclock seconds. Used by RX and TX timestamping.
+ * pair by reading the live wallclock seconds. Used by RX timestamping.
  * Takes the bus lock internally. */
 int  aes67_ts_reconstruct(struct aes67_priv *p, u8 cap_sec, u32 cap_nsec,
 			  u64 *ns_out);
+/* Full 64-bit ns timestamp of the last transmitted frame (bus lock held). */
+int  aes67_tx_ts_read_locked(struct aes67_priv *p, u64 *ns_out);
 
 #endif /* AES67_ETH_H */

@@ -236,10 +236,22 @@ static int aes67_phc_enable(struct ptp_clock_info *info,
  * reading the live wallclock seconds. The captured seconds field wraps every
  * 16 s; capture-to-read latency is far below that, so the low 4 bits uniquely
  * place the timestamp within the live seconds' 16 s block. */
+static u64 ts_expand(u64 wc_sec, u8 cap_sec, u32 cap_nsec)
+{
+	u64 full_sec;
+
+	cap_sec &= 0xf;
+	full_sec = (wc_sec & ~0xfULL) | cap_sec;
+	if (cap_sec > (u8)(wc_sec & 0xf))
+		full_sec -= 16;   /* captured just before the 16 s boundary */
+
+	return full_sec * NS_PER_SEC + (cap_nsec & 0x3fffffff);
+}
+
 int aes67_ts_reconstruct(struct aes67_priv *p, u8 cap_sec, u32 cap_nsec,
 			 u64 *ns_out)
 {
-	u64 wc_sec, full_sec;
+	u64 wc_sec;
 	int ret;
 
 	aes67_bus_lock(p);
@@ -248,12 +260,50 @@ int aes67_ts_reconstruct(struct aes67_priv *p, u8 cap_sec, u32 cap_nsec,
 	if (ret)
 		return ret;
 
-	cap_sec &= 0xf;
-	full_sec = (wc_sec & ~0xfULL) | cap_sec;
-	if (cap_sec > (u8)(wc_sec & 0xf))
-		full_sec -= 16;   /* captured just before the 16 s boundary */
+	*ns_out = ts_expand(wc_sec, cap_sec, cap_nsec);
+	return 0;
+}
 
-	*ns_out = full_sec * NS_PER_SEC + (cap_nsec & 0x3fffffff);
+/* The live wallclock and the TX timestamp are consecutive registers in the
+ * current map (seconds lo, hi, nanoseconds, timestamp sec, nsec): one burst
+ * then replaces four single reads. A map with another order reads them singly. */
+#define TX_TS_BLOCK \
+	(AES67_REG_AES67_CSR_WALLCLOCK_SECONDS_IN_HI == \
+		AES67_REG_AES67_CSR_WALLCLOCK_SECONDS_IN_LO + 4 && \
+	 AES67_REG_AES67_CSR_TX_TIMESTAMP_SEC_IN == \
+		AES67_REG_AES67_CSR_WALLCLOCK_SECONDS_IN_LO + 12 && \
+	 AES67_REG_AES67_CSR_TX_TIMESTAMP_NSEC_IN == \
+		AES67_REG_AES67_CSR_WALLCLOCK_SECONDS_IN_LO + 16)
+
+int aes67_tx_ts_read_locked(struct aes67_priv *p, u64 *ns_out)
+{
+	u32 ts_sec, ts_nsec;
+	u64 wc_sec;
+	int ret;
+
+	if (TX_TS_BLOCK) {
+		u32 w[5];
+
+		ret = aes67_wb_read_words_locked(p, AES67_REG_AES67_CSR_WALLCLOCK_SECONDS_IN_LO,
+						 w, ARRAY_SIZE(w));
+		if (ret)
+			return ret;
+		wc_sec  = ((u64)(w[1] & 0xffff) << 32) | w[0];
+		ts_sec  = w[3];
+		ts_nsec = w[4];
+	} else {
+		ret = aes67_wb_read_locked(p, AES67_REG_AES67_CSR_TX_TIMESTAMP_SEC_IN, &ts_sec);
+		if (ret)
+			return ret;
+		ret = aes67_wb_read_locked(p, AES67_REG_AES67_CSR_TX_TIMESTAMP_NSEC_IN, &ts_nsec);
+		if (ret)
+			return ret;
+		ret = read_wc_seconds_locked(p, &wc_sec);
+		if (ret)
+			return ret;
+	}
+
+	*ns_out = ts_expand(wc_sec, ts_sec & 0xf, ts_nsec);
 	return 0;
 }
 

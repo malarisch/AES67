@@ -40,6 +40,13 @@ int aes67_wb_write(struct aes67_priv *p, u32 addr, u32 val)
 	return spibone_write(p->sb, aes67_addr(p, addr), val);
 }
 
+/* n consecutive registers in one transaction */
+int aes67_wb_read_words_locked(struct aes67_priv *p, u32 addr, u32 *words,
+			       unsigned int n)
+{
+	return spibone_burst_read_locked(p->sb, aes67_addr(p, addr), words, n);
+}
+
 /* one payload byte per word, in the low byte */
 int aes67_wb_write_burst_locked(struct aes67_priv *p, u32 addr,
 				const u8 *bytes, unsigned int n)

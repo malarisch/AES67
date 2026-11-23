@@ -163,6 +163,8 @@ def _build_target(target, args):
             target        = "aes67_bridge",
             with_servo    = not args.no_servo_csr,
             with_metering = not args.no_metering_csr,
+            with_hw_ptp   = not args.no_hw_ptp_csr,
+            with_ctrl     = not args.no_ctrl_csr,
         )
     elif target == "gowin":
         platform = GowinStubPlatform()
@@ -223,6 +225,8 @@ def main():
     parser.add_argument("--bios-console",       default="full", choices=["full", "lite", "disable"], help="BIOS console mode (disable saves most ROM)")
     parser.add_argument("--no-servo-csr",       action="store_true", help="aes67_bridge: drop the PTP servo tuning + monitoring CSRs (FPGA configures the servo statically via a generic). Ports stay; logic is optimized away.")
     parser.add_argument("--no-metering-csr",    action="store_true", help="aes67_bridge: drop the audio metering CSRs (FPGA has metering disabled). Ports stay; logic is optimized away.")
+    parser.add_argument("--no-hw-ptp-csr",      action="store_true", help="aes67_bridge: for gateware only built with PTP_IN_SOFTWARE. Leaves the registers of the FPGA's own PTP stack out of the map (ptp_time_source, ptp_*_msg_interval, ptp_gm_*, parser_*, ptp_path_delay, ptp_offset, ptp_leader_id_*); the registers behind them move up. Do not use for hardware-PTP gateware.")
+    parser.add_argument("--no-ctrl-csr",        action="store_true", help="aes67_bridge: drop the LiteX SoC controller (ctrl_reset, ctrl_scratch, ctrl_bus_errors). All other addresses stay.")
     parser.add_argument("--ptp-in-software",     action="store_true", help="Deprecated no-op: the PTP-in-software wallclock CSRs are now always part of the aes67_bridge map, so the CSR layout no longer depends on the PTP mode (hardware-PTP gateware ignores the wallclock control CSRs).")
     parser.add_argument("--output-dir",         default=None,              help="Output directory")
     args = parser.parse_args()

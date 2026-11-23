@@ -49,7 +49,8 @@ class AES67SoC(SoCCore):
     def __init__(self, platform, sys_clk_freq, target="cyclone10",
                  with_hyperram=False,
                  integrated_sram_size=4*1024,
-                 with_servo=True, with_metering=True, **kwargs):
+                 with_servo=True, with_metering=True,
+                 with_hw_ptp=True, with_ctrl=True, **kwargs):
 
         # Architecture: the AES67 register surface (CSRs + eth_buf + stream RAMs)
         # lives ONLY in the standalone "aes67_bridge" module.  Every other target
@@ -98,6 +99,11 @@ class AES67SoC(SoCCore):
                 ident                    = "",
                 with_uart                = False,
                 with_timer               = False,
+                # aes67_bridge only: without the SoC controller (ctrl_reset,
+                # ctrl_scratch, ctrl_bus_errors).  The bridge is a register
+                # block behind the master's own controller; its hosts use
+                # aes67_csr_scratch and aes67_csr_reset.
+                with_ctrl                = with_ctrl or not is_aes67_bridge,
                 **kwargs,
             )
             # Keep the target name visible in csr.csv/csr.json as a constant
@@ -343,11 +349,19 @@ class AES67SoC(SoCCore):
             # created *in this scope* so Migen names its nets after the SoC
             # attribute (e.g. ``aes67_csr_*`` — the names the Quartus timing
             # constraints in FPGA/sdc/litex_csr.sdc match on), then wired up.
-            self.aes67_csr = AES67CSRs(with_servo=with_servo, with_metering=with_metering)
+            # Fixed CSR banks, so the register addresses do not depend on
+            # whether the SoC controller (bank 1) is there.
+            self.csr.add("aes67_csr", n=0, use_loc_if_exists=True)
+            self.csr.add("eth_buf",   n=2, use_loc_if_exists=True)
+
+            self.aes67_csr = AES67CSRs(with_servo=with_servo, with_metering=with_metering,
+                                       with_hw_ptp=with_hw_ptp)
             add_aes67_csr(self, platform)
 
             self.eth_buf = EthPacketBuffer()
             add_eth_buffer(self, platform, origin=self.mem_map["eth_buf"])
+            # tx_send of eth_buf requests a TX like the ctrl bit of aes67_csr
+            self.comb += self.aes67_csr.i_eth_tx_send.eq(self.eth_buf.o_tx_request)
 
             self.tx_stream_cfg = StreamConfigRAM()
             add_stream_cfg(self, platform, name="tx_stream_cfg",

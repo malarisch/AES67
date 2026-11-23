@@ -179,11 +179,16 @@ pub struct PtpConfig {
 }
 
 /// Read the current PTP config. The first read propagates errors (connection
-/// liveness); the rest are best-effort.
+/// liveness); the rest are best-effort. Gateware built for software PTP only
+/// has none of these registers: everything is `None` then.
 pub fn ptp_config(dev: &mut dyn ControlApi) -> Result<PtpConfig, ConfigError> {
-    let priority1 = dev.read_register(REG_GM_PRIORITY1)? as u8;
+    let priority1 = match dev.read_register(REG_GM_PRIORITY1) {
+        Ok(v) => Some(v as u8),
+        Err(ConfigError::UnknownRegister(_)) => None,
+        Err(e) => return Err(e),
+    };
     Ok(PtpConfig {
-        priority1: Some(priority1),
+        priority1,
         priority2: dev.read_register(REG_GM_PRIORITY2).ok().map(|v| v as u8),
         clock_class: dev.read_register(REG_GM_CLOCK_CLASS).ok().map(|v| v as u8),
         clock_accuracy: dev.read_register(REG_GM_CLOCK_ACCURACY).ok().map(|v| v as u8),

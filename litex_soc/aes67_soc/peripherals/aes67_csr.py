@@ -18,10 +18,19 @@ class AES67CSRs(LiteXModule, AutoCSR):
     are still declared so the board top-level wires unchanged and Quartus does
     not complain; the now-unused outputs are simply left undriven (constant 0)
     and the unused inputs dangling, both optimized away during synthesis.
+
+    ``with_hw_ptp=False`` is for gateware that is only ever built with
+    ``PTP_IN_SOFTWARE``: the registers of the FPGA's own PTP stack (grandmaster
+    parameters, message intervals, parser tuning; path delay, offset and leader
+    identity) are consumed or fed by nothing there, so they are left out of the
+    map.  The registers behind them move up: hosts take the addresses from the
+    generated csr.csv and treat these names as absent.  The outputs hold the
+    reset values.
     """
-    def __init__(self, with_servo=True, with_metering=True):
+    def __init__(self, with_servo=True, with_metering=True, with_hw_ptp=True):
         self.with_servo    = with_servo
         self.with_metering = with_metering
+        self.with_hw_ptp   = with_hw_ptp
 
         # =====================================================================
         # Input signals (directly active from external FPGA logic)
@@ -36,6 +45,8 @@ class AES67CSRs(LiteXModule, AutoCSR):
         self.i_ptp_path_delay      = Signal(32)
         self.i_ptp_offset          = Signal(32)
         self.i_eth_tx_done         = Signal()
+        # second TX request source (eth_buf tx_send), ORed into o_eth_tx_request
+        self.i_eth_tx_send         = Signal()
         self.i_eth_rx_overflow     = Signal()
         # RX underrun-mute diagnostics (mute_channels, LSBs)
         self.i_rx_mute             = Signal(8)
@@ -147,13 +158,14 @@ class AES67CSRs(LiteXModule, AutoCSR):
         ])
 
         # PTP path delay / offset from master as computed by the FPGA PTP servo.
-        # Always present so the CSR layout is identical for hardware- and
-        # software-PTP gateware (a --ptp-in-software FPGA feeds constant 0 and
+        # Present unless with_hw_ptp is off, so the CSR layout is identical for
+        # hardware- and software-PTP gateware (a --ptp-in-software FPGA feeds constant 0 and
         # the host sources these from its own PTP stack).  The map used to
         # change with the PTP mode, which silently broke hosts built against
         # the other variant's headers.
-        self.ptp_path_delay = CSRStatus(32, description="PTP path delay (ns, hardware PTP servo; 0 in software-PTP gateware)")
-        self.ptp_offset     = CSRStatus(32, description="PTP offset from master (ns, hardware PTP servo; 0 in software-PTP gateware)")
+        if with_hw_ptp:
+            self.ptp_path_delay = CSRStatus(32, description="PTP path delay (ns, hardware PTP servo; 0 in software-PTP gateware)")
+            self.ptp_offset     = CSRStatus(32, description="PTP offset from master (ns, hardware PTP servo; 0 in software-PTP gateware)")
 
         # =====================================================================
         # CSR: Control registers (RW) — directly drive output signals
@@ -165,20 +177,21 @@ class AES67CSRs(LiteXModule, AutoCSR):
         ])
 
         self.mac_addr_lo = CSRStorage(32, description="MAC address [31:0]")
-        self.mac_addr_hi = CSRStorage(32, description="MAC address [47:32] (bits [15:0] used)")
+        self.mac_addr_hi = CSRStorage(16, description="MAC address [47:32] (bits [15:0] used)")
         self.ip_addr     = CSRStorage(32, description="IP address [31:0]")
 
-        self.ptp_leader_id_lo = CSRStatus(32, description="PTP leader identity [31:0] (from FPGA BMA)")
-        self.ptp_leader_id_hi = CSRStatus(32, description="PTP leader identity [63:32] (from FPGA BMA)")
+        if with_hw_ptp:
+            self.ptp_leader_id_lo = CSRStatus(32, description="PTP leader identity [31:0] (from FPGA BMA)")
+            self.ptp_leader_id_hi = CSRStatus(32, description="PTP leader identity [63:32] (from FPGA BMA)")
 
-        self.ptp_time_source = CSRStorage(8, description="PTP time source")
-        self.ptp_log_msg_interval = CSRStorage(8, description="PTP logMessageInterval")
-        self.ptp_announce_msg_interval = CSRStorage(8, description="PTP announce logMessageInterval")
+            self.ptp_time_source = CSRStorage(8, description="PTP time source")
+            self.ptp_log_msg_interval = CSRStorage(8, description="PTP logMessageInterval")
+            self.ptp_announce_msg_interval = CSRStorage(8, description="PTP announce logMessageInterval")
 
-        self.ptp_gm_priority1     = CSRStorage(8, description="PTP GM priority1")
-        self.ptp_gm_priority2     = CSRStorage(8, description="PTP GM priority2")
-        self.ptp_gm_clock_class   = CSRStorage(8, description="PTP GM clock class")
-        self.ptp_gm_clock_accuracy = CSRStorage(8, description="PTP GM clock accuracy")
+            self.ptp_gm_priority1     = CSRStorage(8, description="PTP GM priority1")
+            self.ptp_gm_priority2     = CSRStorage(8, description="PTP GM priority2")
+            self.ptp_gm_clock_class   = CSRStorage(8, description="PTP GM clock class")
+            self.ptp_gm_clock_accuracy = CSRStorage(8, description="PTP GM clock accuracy")
 
         # -- Audio metering CSRs (RO status + RW clear) --
         # Dropped entirely when metering is disabled in the FPGA (the i_*meter*
@@ -212,16 +225,17 @@ class AES67CSRs(LiteXModule, AutoCSR):
             self.servo_unlock_threshold_ns  = CSRStorage(32, reset=5000, description="Servo unlock threshold (ns)")
             self.servo_lock_count_threshold = CSRStorage(8,  reset=24,   description="Servo consecutive samples needed to lock")
 
-        self.parser_min_filter = CSRStorage(32, reset=(2 << 8), fields=[
-            CSRField("enable",       size=1, offset=0,  description="Enable min filter"),
-            CSRField("active_depth", size=8, offset=8,  description="Active min filter depth (clamped to MIN_FILTER_DEPTH)"),
-        ])
+        if with_hw_ptp:
+            self.parser_min_filter = CSRStorage(32, reset=(2 << 8), fields=[
+                CSRField("enable",       size=1, offset=0,  description="Enable min filter"),
+                CSRField("active_depth", size=8, offset=8,  description="Active min filter depth (clamped to MIN_FILTER_DEPTH)"),
+            ])
 
-        # IEEE 1588 delayAsymmetry (signed ns). Positive = downstream
-        # (Master->Slave) path is longer than upstream. Used to compensate
-        # static PHY/MAC TX vs RX latency mismatch (e.g. LAN8720A).
-        self.parser_delay_asymmetry_ns = CSRStorage(32, reset=0,
-            description="PTP delayAsymmetry (signed ns); positive = M2S path longer than S2M")
+            # IEEE 1588 delayAsymmetry (signed ns). Positive = downstream
+            # (Master->Slave) path is longer than upstream. Used to compensate
+            # static PHY/MAC TX vs RX latency mismatch (e.g. LAN8720A).
+            self.parser_delay_asymmetry_ns = CSRStorage(32, reset=0,
+                description="PTP delayAsymmetry (signed ns); positive = M2S path longer than S2M")
 
         # Unified reset register: one CSR, one bit per resettable domain (active
         # high, held while the bit is set).  Replaces the former standalone
@@ -264,8 +278,8 @@ class AES67CSRs(LiteXModule, AutoCSR):
 
         # Wallclock control to FPGA (RW)
         self.wallclock_seconds_out_lo  = CSRStorage(32, description="Wallclock set value seconds [31:0] (SoC -> FPGA)")
-        self.wallclock_seconds_out_hi  = CSRStorage(32, description="Wallclock set value seconds [47:32] (bits [15:0] used)")
-        self.wallclock_nanoseconds_out = CSRStorage(32, description="Wallclock set value nanoseconds [29:0] (SoC -> FPGA)")
+        self.wallclock_seconds_out_hi  = CSRStorage(16, description="Wallclock set value seconds [47:32] (bits [15:0] used)")
+        self.wallclock_nanoseconds_out = CSRStorage(30, description="Wallclock set value nanoseconds [29:0] (SoC -> FPGA)")
         self.wallclock_ppb             = CSRStorage(20, description="Wallclock frequency correction (signed ppb, SoC -> FPGA)")
         self.wallclock_ctrl = CSRStorage(32, fields=[
             CSRField("set",       size=1, offset=0, description="Load wallclock_seconds_out/nanoseconds_out into the FPGA wallclock"),
@@ -275,7 +289,7 @@ class AES67CSRs(LiteXModule, AutoCSR):
         # Appended after wallclock_ctrl: keeps all pre-existing CSR addresses
         # stable (old bitstreams stay compatible; they just ignore these).
         self.nco_ppb_adj_lo = CSRStorage(32, description="NCO (media clock) increment adjustment [31:0] (signed, 48-bit NCO increment units = ppb x 55340 @ 48k/125MHz; SoC -> FPGA). Write LO first, then HI — the value commits on the HI write.")
-        self.nco_ppb_adj_hi = CSRStorage(32, description="NCO increment adjustment [47:32] (bits [15:0] used, sign extension; commits the value)")
+        self.nco_ppb_adj_hi = CSRStorage(16, description="NCO increment adjustment [47:32] (bits [15:0] used, sign extension; commits the value)")
         self.nco_ppb_adj_valid = CSRStorage(1, description="Write strobe: pulse 1 -> 0 AFTER writing nco_ppb_adj_lo/hi — the NCO captures the value on any edge.")
 
         # =====================================================================
@@ -319,14 +333,9 @@ class AES67CSRs(LiteXModule, AutoCSR):
             self.status.fields.ptp_is_follower.eq(self.i_ptp_is_follower),
             self.status.fields.rx_mute.eq(self.i_rx_mute),
 
-            self.ptp_leader_id_lo.status.eq(self.i_ptp_leader_id[:32]),
-            self.ptp_leader_id_hi.status.eq(self.i_ptp_leader_id[32:]),
-
             # PTP lock / path delay / offset readouts (constant 0 from a
             # software-PTP FPGA — the ports dangle there).
             self.status.fields.wallclock_locked.eq(self.i_wallclock_locked),
-            self.ptp_path_delay.status.eq(self.i_ptp_path_delay),
-            self.ptp_offset.status.eq(self.i_ptp_offset),
 
             # Static build configuration — bit layout per system_cfg_to_vector()
             # (system_cfg_pkg.vhd): [71]=ptp_in_software, [70]=static_ptp_config,
@@ -348,20 +357,11 @@ class AES67CSRs(LiteXModule, AutoCSR):
         # =====================================================================
         self.comb += [
             self.o_pll_ppb_start.eq(self.ctrl.fields.pll_ppb_start),
-            self.o_eth_tx_request.eq(self.ctrl.fields.eth_tx_request),
+            self.o_eth_tx_request.eq(self.ctrl.fields.eth_tx_request | self.i_eth_tx_send),
             self.o_adda_nrst.eq(self.ctrl.fields.adda_nrst),
 
             self.o_mac_addr.eq(Cat(self.mac_addr_lo.storage, self.mac_addr_hi.storage[:16])),
             self.o_ip_addr.eq(self.ip_addr.storage),
-
-            self.o_ptp_time_source.eq(self.ptp_time_source.storage),
-            self.o_ptp_log_msg_interval.eq(self.ptp_log_msg_interval.storage),
-            self.o_ptp_announce_msg_interval.eq(self.ptp_announce_msg_interval.storage),
-
-            self.o_ptp_gm_priority1.eq(self.ptp_gm_priority1.storage),
-            self.o_ptp_gm_priority2.eq(self.ptp_gm_priority2.storage),
-            self.o_ptp_gm_clock_class.eq(self.ptp_gm_clock_class.storage),
-            self.o_ptp_gm_clock_accuracy.eq(self.ptp_gm_clock_accuracy.storage),
 
             # Unified reset CSR -> per-domain reset outputs
             self.o_ptp_reset.eq(self.reset.fields.ptp),
@@ -369,11 +369,33 @@ class AES67CSRs(LiteXModule, AutoCSR):
             self.o_rx_reset.eq(self.reset.fields.rx),
             self.o_eth_reset.eq(self.reset.fields.eth),
 
-            # PTP parser tuning (always present) -> output signals
-            self.o_parser_min_filter_enable.eq(self.parser_min_filter.fields.enable),
-            self.o_parser_min_filter_active_depth.eq(self.parser_min_filter.fields.active_depth),
-            self.o_parser_delay_asymmetry_ns.eq(self.parser_delay_asymmetry_ns.storage),
         ]
+
+        # -- Hardware PTP stack (only when its CSRs exist; else the outputs
+        #    hold the reset values) --------------------------------------------
+        if with_hw_ptp:
+            self.comb += [
+                self.ptp_leader_id_lo.status.eq(self.i_ptp_leader_id[:32]),
+                self.ptp_leader_id_hi.status.eq(self.i_ptp_leader_id[32:]),
+                # path delay / offset readouts of the FPGA servo
+                self.ptp_path_delay.status.eq(self.i_ptp_path_delay),
+                self.ptp_offset.status.eq(self.i_ptp_offset),
+
+                self.o_ptp_time_source.eq(self.ptp_time_source.storage),
+                self.o_ptp_log_msg_interval.eq(self.ptp_log_msg_interval.storage),
+                self.o_ptp_announce_msg_interval.eq(self.ptp_announce_msg_interval.storage),
+
+                self.o_ptp_gm_priority1.eq(self.ptp_gm_priority1.storage),
+                self.o_ptp_gm_priority2.eq(self.ptp_gm_priority2.storage),
+                self.o_ptp_gm_clock_class.eq(self.ptp_gm_clock_class.storage),
+                self.o_ptp_gm_clock_accuracy.eq(self.ptp_gm_clock_accuracy.storage),
+
+                self.o_parser_min_filter_enable.eq(self.parser_min_filter.fields.enable),
+                self.o_parser_min_filter_active_depth.eq(self.parser_min_filter.fields.active_depth),
+                self.o_parser_delay_asymmetry_ns.eq(self.parser_delay_asymmetry_ns.storage),
+            ]
+        else:
+            self.comb += self.o_parser_min_filter_active_depth.eq(2)
 
         # -- Audio metering wiring (only when metering CSRs exist) -------------
         if with_metering:

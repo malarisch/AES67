@@ -5,11 +5,16 @@ litex_eth_buffer_bridge (VHDL); TX is a 1518-byte buffer in here."""
 
 from litex.gen import *
 
-from migen import Memory
+from migen import Memory, Cat, Replicate
 from litex.soc.integration.soc import SoCRegion
-from litex.soc.interconnect.csr import AutoCSR, CSRStorage, CSRStatus
+from litex.soc.interconnect.csr import AutoCSR, CSR, CSRStorage, CSRStatus
 from litex.soc.interconnect import wishbone
-from litex.soc.interconnect.csr_eventmanager import EventManager, EventSourceProcess
+from litex.soc.interconnect.csr_eventmanager import (
+    EventManager, EventSourceProcess, EventSourceLevel)
+
+# caps CSR: bit 0 = the single-access registers below exist (rx_head, rx_pop,
+# tx_send) together with the level event rx_level.
+ETH_BUF_CAP_FAST = 1 << 0
 
 
 # -- Ethernet Packet Buffers --------------------------------------------------
@@ -39,6 +44,22 @@ class EthPacketBuffer(LiteXModule, AutoCSR):
     generations before the packed layout carried one payload byte per word
     and did not have this CSR — hosts resolve it by name from csr.csv and
     fall back to byte packing when it is absent.
+
+    Hosts on a slow bus (SPI) pay per register access, so the frame handshake
+    also exists as one access per step (``caps`` bit 0; the registers above
+    keep working unchanged next to it):
+      - ``rx_head``:  frame valid (bit 31) and its length (bits 10:0) in one
+                      read. ``rx_len`` alone is only valid while ``rx_ready``
+                      is set, so two reads can pair a stale length with a
+                      frame that arrived in between.
+      - ``rx_pop``:   write 1 releases the head frame (``rx_ack`` 1 -> 0).
+      - ``tx_send``:  write the length: sets ``tx_len`` and requests the TX
+                      (``tx_len`` write + ``eth_tx_request`` pulse of the
+                      aes67_csr ``ctrl`` register).
+      - event ``rx_level`` (bit 1 of the EventManager): follows "frame
+                      published" as a level, nothing to clear. Enable it
+                      *instead of* ``rx_ready`` for an interrupt that needs no
+                      register access of its own.
     """
     def __init__(self):
         # -- External FPGA-side signals --
@@ -52,20 +73,35 @@ class EthPacketBuffer(LiteXModule, AutoCSR):
         self.o_tx_data   = Signal(8)    # data byte to FPGA
         self.i_tx_addr   = Signal(11)   # read address from FPGA (0..1517)
         self.o_tx_len    = Signal(11)   # packet length for FPGA
+        # TX request of tx_send (sys domain, held long enough for the edge
+        # detector behind the mac_tx synchroniser); the SoC ORs it into the
+        # eth_tx_request of aes67_csr
+        self.o_tx_request = Signal()
 
         # -- IRQ (EventManager required by LiteX irq.add()) --
         self.submodules.ev = EventManager()
         self.ev.rx_ready = EventSourceProcess(description="RX packet received")
+        self.ev.rx_level = EventSourceLevel(description="RX packet published (level)")
         self.ev.finalize()
 
         # -- CSRs --
         self.rx_len    = CSRStatus(16, description="RX packet length (bytes)")
         self.rx_ready  = CSRStatus(1,  description="RX packet ready to read")
         self.rx_ack    = CSRStorage(1,  description="Write 1 to acknowledge RX packet")
-        self.tx_len    = CSRStorage(16, description="TX packet length (bytes)")
+        self.tx_len    = CSRStorage(16, write_from_dev=True,
+            description="TX packet length (bytes)")
         self.bytes_per_word = CSRStatus(8, reset=4,
             description="Payload bytes per 32-bit buffer word (absent on "
                         "legacy 1-byte-per-word gateware)")
+        # Appended: every address above is the one of older gateware, where
+        # these read as 0 (caps = 0: not there).
+        self.caps      = CSRStatus(8, reset=ETH_BUF_CAP_FAST,
+            description="Capabilities: bit 0 = rx_head, rx_pop, tx_send and "
+                        "the rx_level event exist")
+        self.rx_head   = CSRStatus(32,
+            description="RX head frame: bit 31 = valid, bits 10:0 = length (bytes)")
+        self.rx_pop    = CSR(1)    # write 1: release the RX head frame
+        self.tx_send   = CSR(11)   # write the length: set tx_len and send
 
         # -- TX memory (simple dual port, independent clocks) --
         #   - "sys"    port: CPU writes (Wishbone, SoC clock)
@@ -148,14 +184,41 @@ class EthPacketBuffer(LiteXModule, AutoCSR):
         self.comb += [
             self.rx_len.status.eq(self.i_rx_len),
             self.rx_ready.status.eq(self.i_rx_valid),
-            self.o_rx_ack.eq(self.rx_ack.storage),
             self.o_tx_len.eq(self.tx_len.storage[:11]),
+            self.rx_head.status.eq(
+                Cat(self.i_rx_len, Replicate(0, 20), self.i_rx_valid)),
+        ]
+
+        # rx_pop: the bridge pops on the rising edge of rx_ack, one sys cycle
+        # is enough (same clock domain).
+        rx_pop = Signal()
+        self.sync += rx_pop.eq(self.rx_pop.re & self.rx_pop.r[0])
+        self.comb += self.o_rx_ack.eq(self.rx_ack.storage | rx_pop)
+
+        # tx_send: the length goes to tx_len, the request is held for 255 sys
+        # cycles: the bridge takes its rising edge behind a 2-FF synchroniser
+        # in the mac_tx domain (slowest: 2.5 MHz at 10 Mbit/s, 400 ns), and it
+        # is low again long before a host can send the next frame.
+        tx_hold = Signal(8)
+        self.comb += [
+            self.tx_len.we.eq(self.tx_send.re),
+            self.tx_len.dat_w.eq(self.tx_send.r),
+            self.o_tx_request.eq(tx_hold != 0),
+        ]
+        self.sync += [
+            If(self.tx_send.re,
+                tx_hold.eq(255),
+            ).Elif(tx_hold != 0,
+                tx_hold.eq(tx_hold - 1),
+            ),
         ]
 
         # IRQ: EventSourceProcess triggers on low->high of its trigger input
         # (it is active-low internally, so we invert: trigger=~rx_valid means
         #  IRQ fires when rx_valid goes high)
         self.comb += self.ev.rx_ready.trigger.eq(~self.i_rx_valid)
+        # the level event is its trigger: pending while a frame is published
+        self.comb += self.ev.rx_level.trigger.eq(self.i_rx_valid)
 
 
 def add_eth_buffer(soc, platform, origin):

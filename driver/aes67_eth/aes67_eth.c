@@ -24,6 +24,7 @@
 #include <linux/net_tstamp.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/ptp_classify.h>
 #include <linux/workqueue.h>
 
 #include "aes67_eth.h"
@@ -31,6 +32,9 @@
 static unsigned int poll_ms = 1;
 module_param(poll_ms, uint, 0644);
 MODULE_PARM_DESC(poll_ms, "RX poll interval (ms) when no IRQ is wired");
+
+/* With an IRQ the poll worker is only a backstop (link state, a missed edge). */
+#define AES67_IRQ_BACKSTOP_MS  1000
 
 /* -1 = follow the gateware (system_cfg_flags.ptp_in_software): software-PTP
  * gateware appends the 5-byte RX timestamp trailer, hardware-PTP gateware
@@ -51,6 +55,18 @@ MODULE_PARM_DESC(map_check, "Verify at probe that aes67_regs.h matches the gatew
 static unsigned int rx_strip = AES67_FCS_LEN;
 module_param(rx_strip, uint, 0644);
 MODULE_PARM_DESC(rx_strip, "Trailing bytes (FCS) to drop from each RX frame (default 4; try 0)");
+
+/* aes67_regs.h of a map without the single-access frame handshake (eth_buf
+ * caps): build the legacy paths only. */
+#ifdef AES67_REG_ETH_BUF_CAPS
+#define AES67_HAVE_FAST  1
+#else
+#define AES67_HAVE_FAST  0
+#define AES67_REG_ETH_BUF_CAPS     0
+#define AES67_REG_ETH_BUF_RX_HEAD  0
+#define AES67_REG_ETH_BUF_RX_POP   0
+#define AES67_REG_ETH_BUF_TX_SEND  0
+#endif
 
 #define TX_QUEUE_MAX        32
 #define TX_QUEUE_WAKE       8
@@ -108,7 +124,8 @@ static void aes67_tx_one(struct aes67_priv *p, struct sk_buff *skb)
 	bool want_ts = p->hwts_tx_on &&
 		       (skb_shinfo(skb)->tx_flags & SKBTX_HW_TSTAMP);
 	u32 tx_base = AES67_MEM_ETH_BUF + AES67_TX_REGION_OFFSET;
-	u32 ts_sec = 0, ts_nsec = 0;
+	bool ts_ok = false;
+	u64 ts_ns = 0;
 	int ret = 0;
 
 	if (skb->len > AES67_MAX_FRAME || skb->len < MIN_ETH_FRAME) {
@@ -126,17 +143,20 @@ static void aes67_tx_one(struct aes67_priv *p, struct sk_buff *skb)
 	else
 		ret = aes67_wb_write_burst_locked(p, tx_base, skb->data,
 						  skb->len);
-	if (!ret)
+	if (!ret && p->fast) {
+		/* length + request in one write */
+		ret = aes67_wb_write_locked(p, AES67_REG_ETH_BUF_TX_SEND, skb->len);
+	} else if (!ret) {
 		ret = aes67_wb_write_locked(p, AES67_REG_ETH_BUF_TX_LEN, skb->len);
-	if (!ret)
-		aes67_tx_pulse_request_locked(p);
+		if (!ret)
+			aes67_tx_pulse_request_locked(p);
+	}
 
 	/* The TX timestamp CSR holds only the *last* transmitted frame, so read
 	 * it back here while we still hold the bus and before any other TX. */
 	if (!ret && want_ts) {
 		aes67_wait_tx_done_locked(p);
-		aes67_wb_read_locked(p, AES67_REG_AES67_CSR_TX_TIMESTAMP_SEC_IN, &ts_sec);
-		aes67_wb_read_locked(p, AES67_REG_AES67_CSR_TX_TIMESTAMP_NSEC_IN, &ts_nsec);
+		ts_ok = !aes67_tx_ts_read_locked(p, &ts_ns);
 	}
 	aes67_bus_unlock(p);
 
@@ -149,14 +169,11 @@ static void aes67_tx_one(struct aes67_priv *p, struct sk_buff *skb)
 	ndev->stats.tx_packets++;
 	ndev->stats.tx_bytes += skb->len;
 
-	if (want_ts) {
+	if (ts_ok) {
 		struct skb_shared_hwtstamps hwts = {};
-		u64 ns;
 
-		if (!aes67_ts_reconstruct(p, ts_sec & 0xf, ts_nsec, &ns)) {
-			hwts.hwtstamp = ns_to_ktime(ns);
-			skb_tstamp_tx(skb, &hwts);
-		}
+		hwts.hwtstamp = ns_to_ktime(ts_ns);
+		skb_tstamp_tx(skb, &hwts);
 	}
 	dev_consume_skb_any(skb);
 }
@@ -191,7 +208,22 @@ static netdev_tx_t aes67_start_xmit(struct sk_buff *skb, struct net_device *ndev
 
 /* --- RX path (process context) -------------------------------------------- */
 
-/* Drain one ready frame. Returns true if a frame was processed. */
+/* A PTPv2 event message (Sync, Delay_Req, Pdelay_Req, Pdelay_Resp): the frames
+ * a PTP stack needs an RX timestamp for. skb->data is at the Ethernet header. */
+static bool aes67_rx_is_ptp_event(struct sk_buff *skb)
+{
+	unsigned int class = ptp_classify_raw(skb);
+	struct ptp_header *hdr;
+
+	if (class == PTP_CLASS_NONE || (class & PTP_CLASS_VMASK) != PTP_CLASS_V2)
+		return false;
+	skb_reset_mac_header(skb);
+	hdr = ptp_parse_header(skb, class);
+	return hdr && !(ptp_get_msgtype(hdr, class) & 0x8);
+}
+
+/* Drain one ready frame. Returns true if a frame was processed. On gateware
+ * with rx_head this also is the check whether a frame is there. */
 static bool aes67_rx_one(struct aes67_priv *p)
 {
 	struct net_device *ndev = p->netdev;
@@ -206,7 +238,14 @@ static bool aes67_rx_one(struct aes67_priv *p)
 	int ret;
 
 	aes67_bus_lock(p);
-	ret = aes67_wb_read_locked(p, AES67_REG_ETH_BUF_RX_LEN, &raw_len);
+	if (p->fast) {
+		ret = aes67_wb_read_locked(p, AES67_REG_ETH_BUF_RX_HEAD, &raw_len);
+		if (!ret && !(raw_len & AES67_RX_HEAD_VALID))
+			ret = -ENODATA;
+		raw_len &= AES67_RX_HEAD_LEN;
+	} else {
+		ret = aes67_wb_read_locked(p, AES67_REG_ETH_BUF_RX_LEN, &raw_len);
+	}
 	if (ret) {
 		aes67_bus_unlock(p);
 		return false;
@@ -249,10 +288,15 @@ static bool aes67_rx_one(struct aes67_priv *p)
 	payload = total - rx_strip - trailer;
 
 release:
-	/* Release the buffer + clear the RX-ready event regardless. */
-	aes67_wb_write_locked(p, AES67_REG_ETH_BUF_RX_ACK, 1);
-	aes67_wb_write_locked(p, AES67_REG_ETH_BUF_RX_ACK, 0);
-	aes67_wb_write_locked(p, AES67_REG_ETH_BUF_EV_PENDING, AES67_EV_RX_READY);
+	/* Release the buffer regardless; without rx_pop also clear the latched
+	 * RX-ready event (the level event of rx_pop gateware needs no clear). */
+	if (p->fast) {
+		aes67_wb_write_locked(p, AES67_REG_ETH_BUF_RX_POP, 1);
+	} else {
+		aes67_wb_write_locked(p, AES67_REG_ETH_BUF_RX_ACK, 1);
+		aes67_wb_write_locked(p, AES67_REG_ETH_BUF_RX_ACK, 0);
+		aes67_wb_write_locked(p, AES67_REG_ETH_BUF_EV_PENDING, AES67_EV_RX_READY);
+	}
 	aes67_bus_unlock(p);
 
 	if (ret || payload < MIN_ETH_FRAME)
@@ -265,7 +309,8 @@ release:
 	}
 	skb_put_data(skb, p->rx_buf, payload);
 
-	if (trailer && trailer_ok && p->hwts_rx_on) {
+	if (trailer && trailer_ok && p->hwts_rx_on &&
+	    (p->hwts_rx_all || aes67_rx_is_ptp_event(skb))) {
 		u64 ns;
 
 		if (!aes67_ts_reconstruct(p, cap_sec, cap_nsec, &ns))
@@ -279,11 +324,35 @@ release:
 	return true;
 }
 
+/* Drain all ready RX frames. Returns true if at least one was consumed (which
+ * also cleared the RX-ready event). Caller holds rx_lock. */
+static bool aes67_rx_drain(struct aes67_priv *p)
+{
+	bool any = false;
+
+	for (;;) {
+		u32 ready;
+
+		/* rx_len is only valid while rx_ready is set: look first */
+		if (!p->fast) {
+			if (aes67_wb_read(p, AES67_REG_ETH_BUF_RX_READY, &ready))
+				break;
+			if (!(ready & 1))
+				break;
+		}
+		if (!aes67_rx_one(p))
+			break;
+		any = true;
+	}
+	return any;
+}
+
 /* Update carrier from the FPGA PHY link bit, then drain all ready RX frames. */
 static void aes67_service(struct aes67_priv *p)
 {
 	u32 status;
 
+	mutex_lock(&p->rx_lock);
 	if (!aes67_wb_read(p, AES67_REG_AES67_CSR_STATUS, &status)) {
 		bool up = status & AES67_STATUS_ETH_LINK_UP;
 
@@ -293,21 +362,32 @@ static void aes67_service(struct aes67_priv *p)
 			netif_carrier_off(p->netdev);
 	}
 
-	for (;;) {
-		u32 ready;
-
-		if (aes67_wb_read(p, AES67_REG_ETH_BUF_RX_READY, &ready))
-			break;
-		if (!(ready & 1))
-			break;
-		if (!aes67_rx_one(p))
-			break;
-	}
+	aes67_rx_drain(p);
+	mutex_unlock(&p->rx_lock);
 }
 
+/* RX only: the link state is left to the poll worker. */
 static irqreturn_t aes67_irq_thread(int irq, void *dev_id)
 {
-	aes67_service(dev_id);
+	struct aes67_priv *p = dev_id;
+
+	mutex_lock(&p->rx_lock);
+	if (p->fast) {
+		/* Level interrupt: asserted while a frame is published. One
+		 * frame per run, a further one raises it again; nothing to
+		 * clear and nothing to look for afterwards. */
+		aes67_rx_one(p);
+	} else if (!aes67_rx_drain(p)) {
+		/* The request is latched on the edge of "frame ready" and
+		 * normally cleared when a frame is consumed. Without a frame
+		 * (the core was reset in between) nothing cleared it, and the
+		 * level interrupt would fire forever: clear it, then look again
+		 * for a frame that arrived meanwhile and whose edge the clear
+		 * may have wiped. */
+		aes67_wb_write(p, AES67_REG_ETH_BUF_EV_PENDING, AES67_EV_RX_READY);
+		aes67_rx_drain(p);
+	}
+	mutex_unlock(&p->rx_lock);
 	return IRQ_HANDLED;
 }
 
@@ -319,7 +399,9 @@ static void aes67_poll_work(struct work_struct *work)
 	aes67_service(p);
 	if (netif_running(p->netdev))
 		queue_delayed_work(p->wq, &p->poll_work,
-				   msecs_to_jiffies(poll_ms));
+				   msecs_to_jiffies(p->irq > 0 ?
+						    max_t(unsigned int, poll_ms, AES67_IRQ_BACKSTOP_MS) :
+						    poll_ms));
 }
 
 /* --- netdev ops ----------------------------------------------------------- */
@@ -331,8 +413,9 @@ static int aes67_open(struct net_device *ndev)
 
 	aes67_set_fpga_mac(p, ndev->dev_addr);
 
-	/* Enable the eth_buf RX-ready event (drives the IRQ line). */
-	aes67_wb_write(p, AES67_REG_ETH_BUF_EV_ENABLE, AES67_EV_RX_READY);
+	/* Enable the eth_buf RX event that drives the IRQ line. */
+	aes67_wb_write(p, AES67_REG_ETH_BUF_EV_ENABLE,
+		       p->fast ? AES67_EV_RX_LEVEL : AES67_EV_RX_READY);
 
 	if (p->irq > 0) {
 		ret = request_threaded_irq(p->irq, NULL, aes67_irq_thread,
@@ -410,11 +493,29 @@ static int aes67_hwtstamp_set(struct net_device *ndev, struct ifreq *ifr)
 		return -ERANGE;
 	}
 
-	if (cfg.rx_filter == HWTSTAMP_FILTER_NONE) {
+	switch (cfg.rx_filter) {
+	case HWTSTAMP_FILTER_NONE:
 		p->hwts_rx_on = false;
-	} else {
+		break;
+	case HWTSTAMP_FILTER_PTP_V2_EVENT:
+	case HWTSTAMP_FILTER_PTP_V2_SYNC:
+	case HWTSTAMP_FILTER_PTP_V2_DELAY_REQ:
+	case HWTSTAMP_FILTER_PTP_V2_L4_EVENT:
+	case HWTSTAMP_FILTER_PTP_V2_L4_SYNC:
+	case HWTSTAMP_FILTER_PTP_V2_L4_DELAY_REQ:
+	case HWTSTAMP_FILTER_PTP_V2_L2_EVENT:
+	case HWTSTAMP_FILTER_PTP_V2_L2_SYNC:
+	case HWTSTAMP_FILTER_PTP_V2_L2_DELAY_REQ:
+		/* a stamp costs bus accesses: only the frames asked for */
+		p->hwts_rx_all = false;
+		p->hwts_rx_on = true;
+		cfg.rx_filter = HWTSTAMP_FILTER_PTP_V2_EVENT;
+		break;
+	default:
+		p->hwts_rx_all = true;
 		p->hwts_rx_on = true;
 		cfg.rx_filter = HWTSTAMP_FILTER_ALL;
+		break;
 	}
 
 	return copy_to_user(ifr->ifr_data, &cfg, sizeof(cfg)) ? -EFAULT : 0;
@@ -425,7 +526,9 @@ static int aes67_hwtstamp_get(struct net_device *ndev, struct ifreq *ifr)
 	struct aes67_priv *p = netdev_priv(ndev);
 	struct hwtstamp_config cfg = {
 		.tx_type   = p->hwts_tx_on ? HWTSTAMP_TX_ON : HWTSTAMP_TX_OFF,
-		.rx_filter = p->hwts_rx_on ? HWTSTAMP_FILTER_ALL : HWTSTAMP_FILTER_NONE,
+		.rx_filter = !p->hwts_rx_on ? HWTSTAMP_FILTER_NONE :
+			     p->hwts_rx_all ? HWTSTAMP_FILTER_ALL :
+					      HWTSTAMP_FILTER_PTP_V2_EVENT,
 	};
 
 	return copy_to_user(ifr->ifr_data, &cfg, sizeof(cfg)) ? -EFAULT : 0;
@@ -475,7 +578,8 @@ static int aes67_get_ts_info(struct net_device *ndev,
 					SOF_TIMESTAMPING_RX_HARDWARE |
 					SOF_TIMESTAMPING_RAW_HARDWARE;
 		info->tx_types   |= BIT(HWTSTAMP_TX_ON);
-		info->rx_filters |= BIT(HWTSTAMP_FILTER_ALL);
+		info->rx_filters |= BIT(HWTSTAMP_FILTER_ALL) |
+				    BIT(HWTSTAMP_FILTER_PTP_V2_EVENT);
 	}
 	return 0;
 }
@@ -576,6 +680,7 @@ static int aes67_probe(struct platform_device *pdev)
 	skb_queue_head_init(&p->txq);
 	INIT_WORK(&p->tx_work, aes67_tx_work);
 	INIT_DELAYED_WORK(&p->poll_work, aes67_poll_work);
+	mutex_init(&p->rx_lock);
 
 	/* WQ_HIGHPRI: TX timestamps are read back over SPI inside this work.
 	 * At normal priority, busy userspace (omc on the X32) delays it by tens
@@ -636,6 +741,16 @@ static int aes67_probe(struct platform_device *pdev)
 					       &bpw) && bpw == 4;
 		dev_info(dev, "eth_buf packing: %u byte(s)/word\n",
 			 p->buf_packed ? 4 : 1);
+	}
+	if (AES67_HAVE_FAST) {
+		u32 caps;
+
+		/* absent on older gateware: the address reads as 0 there */
+		p->fast = p->buf_packed &&
+			  !aes67_wb_read(p, AES67_REG_ETH_BUF_CAPS, &caps) &&
+			  (caps & AES67_ETH_BUF_CAP_FAST);
+		dev_info(dev, "eth_buf frame handshake: %s\n",
+			 p->fast ? "single access" : "legacy");
 	}
 
 	ret = aes67_phc_register(p);
