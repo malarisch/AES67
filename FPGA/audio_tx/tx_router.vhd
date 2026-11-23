@@ -132,6 +132,12 @@ architecture Behavioral of tx_router is
 
     signal sample_ready_sync : std_logic := '0';
 
+
+    signal due_pending : std_logic_vector(0 to 2**STREAM_IDX_BITS - 1) := (others => '0');
+
+    signal start_media_lat : unsigned(31 downto 0) := (others => '0');
+    signal start_media_ofs : unsigned(8 downto 0) := (others => '0');
+
     -- Extended state machine with sequential RAM read states
     type t_tx_state is (
         IDLE, 
@@ -216,14 +222,25 @@ begin
     -- Uses shadow registers instead of direct RAM access
     -- ==========================================================================
     process(sys_clk_i, reset_n)
+        variable v_queued : boolean;
     begin
         if reset_n = '0' then
             sample_count <= (others => (others => '0'));
             fifo_stream <= (others => (others => '0'));
             fifo_wr_ptr <= (others => '0');
             sample_ready_sync <= '0';
+            due_pending <= (others => '0');
         elsif rising_edge(sys_clk_i) then
             sample_ready_sync <= sample_ready_i;
+            v_queued := false;
+            for i in 0 to max_streams - 1 loop
+                if due_pending(i) = '1' and not v_queued then
+                    fifo_stream(to_integer(fifo_wr_ptr)) <= to_unsigned(i, STREAM_IDX_BITS);
+                    fifo_wr_ptr <= fifo_wr_ptr + 1;
+                    due_pending(i) <= '0';
+                    v_queued := true;
+                end if;
+            end loop;
 
             -- Falling edge of sample_ready (= 50%-duty LR clock), where the media
             -- clock is stable. Per-stream sample counting / packet-due detection.
@@ -235,10 +252,7 @@ begin
                     if threshold_shadow(i) > 3 then
                         if sample_count(i) >= threshold_shadow(i) then
                             sample_count(i) <= (others => '0');
-                            -- Enqueue WHICH stream is due; the start address is
-                            -- re-derived from the media clock at dequeue time.
-                            fifo_stream(to_integer(fifo_wr_ptr)) <= to_unsigned(i, STREAM_IDX_BITS);
-                            fifo_wr_ptr <= fifo_wr_ptr + 1;
+                            due_pending(i) <= '1';
                         else
                             sample_count(i) <= sample_count(i) + 1;
                         end if;
@@ -273,7 +287,6 @@ begin
     -- Sequential RAM reads (one byte per clock) for Block RAM compatibility
     -- ==========================================================================
     process(sys_clk_i, reset_n)
-        variable v_start_media : unsigned(31 downto 0); -- media clock at packet-start time
     begin
         if reset_n = '0' then
             fifo_rd_ptr <= (others => '0');
@@ -316,16 +329,18 @@ begin
                     -- corrects for queue latency: while the packet waits in the queue,
                     -- sample_count and packet_time_i grow by the same sample count, so
                     -- the difference stays pinned to the packet's oldest sample.
-                    v_start_media := unsigned(packet_time_i)
-                        - sample_count(to_integer(current_stream))
-                        - threshold_shadow(to_integer(current_stream));
-                    packet_time_o <= std_logic_vector(v_start_media);
+                    -- Both operands are taken in this one clock (a consistent
+                    -- snapshot), the subtraction follows in LOAD_IP2.
+                    start_media_lat <= unsigned(packet_time_i);
+                    start_media_ofs <= resize(sample_count(to_integer(current_stream)), 9)
+                        + resize(threshold_shadow(to_integer(current_stream)), 9);
 
                     sequence_id_o <= fifo_seqid(to_integer(current_stream));
                     ram_rd_addr <= ram_rd_addr + 1;
                     tx_state <= LOAD_IP2;
 
                 when LOAD_IP2 =>
+                    packet_time_o <= std_logic_vector(start_media_lat - start_media_ofs);
                     ip_addr_o(31 downto 24) <= ram_rd_data;  -- IP byte 1
                     ram_rd_addr <= ram_rd_addr + 1;
                     tx_state <= LOAD_IP3;

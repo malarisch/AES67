@@ -328,6 +328,8 @@ architecture Behavioral of tx_transmitter is
   constant UDP_FIRST     : integer := MAC_HEADER_LENGTH + IP_HEADER_LENGTH; -- 34
   signal csum_arm        : std_logic            := '0';
   signal udp_pseudo_seed : unsigned(31 downto 0) := (others => '0');
+  -- address part of the pseudo-header sum, one state ahead of the seed
+  signal udp_pseudo_addr : unsigned(31 downto 0) := (others => '0');
 
   -- Packet byte offsets of the four checksum bytes. The TX read (packet_ram_port_b)
   -- substitutes the held checksum registers at these offsets instead of reading
@@ -537,6 +539,10 @@ begin
           PACKET_LENGTH      <= FRAME_OVERHEAD + audio_len;
           -- Pre-compute PACKET_LENGTH - 1 to remove subtraction from critical comparison path
           PACKET_LENGTH_MINUS_1 <= FRAME_OVERHEAD + audio_len - 1;
+          udp_pseudo_addr <= resize(unsigned(src_ip_address(31 downto 16)), 32)
+            + resize(unsigned(src_ip_address(15 downto 0)), 32)
+            + resize(unsigned(dst_ip_address(31 downto 16)), 32)
+            + resize(unsigned(dst_ip_address(15 downto 0)), 32);
           SM_AssemblePacket     <= s_A_CalcValues;
         when s_A_CalcValues =>
           -- Derive the RAM read base directly from the packet's media-clock
@@ -575,10 +581,7 @@ begin
           -- and then folds every byte written from UDP_FIRST onward. The IP
           -- accumulator seeds at 0 and folds the 20 header bytes directly, so
           -- no pre-computed IP partial sum is needed anymore.
-          udp_pseudo_seed <= resize(unsigned(src_ip_address(31 downto 16)), 32)
-            + resize(unsigned(src_ip_address(15 downto 0)), 32)
-            + resize(unsigned(dst_ip_address(31 downto 16)), 32)
-            + resize(unsigned(dst_ip_address(15 downto 0)), 32)
+          udp_pseudo_seed <= udp_pseudo_addr
             + resize(to_unsigned(16#0011#, 16), 32)
             + resize(to_unsigned(UDP_HEADER_LENGTH + UDP_PAYLOAD_LENGTH, 16), 32);
           -- Arm both accumulators (clear IP, load UDP seed) before the first

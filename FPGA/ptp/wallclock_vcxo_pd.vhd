@@ -64,8 +64,9 @@ architecture rtl of wallclock_vcxo_pd is
     constant RECIP_SHIFT : natural := 36;
     constant MCLK_RECIP  : unsigned(30 downto 0) :=
         to_unsigned(integer(MCLK_HZ / 1.0e9 * 2.0**RECIP_SHIFT + 0.5), 31);
-    constant RECIP_LO    : unsigned(17 downto 0) := MCLK_RECIP(17 downto 0);
-    constant RECIP_HI    : unsigned(12 downto 0) := MCLK_RECIP(30 downto 18);
+
+    constant RECIP_LO    : unsigned(16 downto 0) := MCLK_RECIP(16 downto 0);
+    constant RECIP_HI    : unsigned(13 downto 0) := MCLK_RECIP(30 downto 17);
 
     -- Latency of the measured edge vs. the reference: 2.5 sys_clk
     -- periods (6.0 with DOMAIN_CLOCKS), in Q16 MCLK cycles
@@ -111,14 +112,14 @@ architecture rtl of wallclock_vcxo_pd is
     signal pd_nsec     : unsigned(29 downto 0) := (others => '0');
     signal pd_raw1     : unsigned(8 downto 0) := (others => '0');
     signal pd_raw2, pd_raw3, pd_raw4, pd_raw5, pd_raw6 : unsigned(8 downto 0) := (others => '0');
-    signal pp_ll       : unsigned(35 downto 0) := (others => '0');
+    signal pp_ll       : unsigned(33 downto 0) := (others => '0');
     signal pp_lh       : unsigned(30 downto 0) := (others => '0');
     signal pp_hl       : unsigned(29 downto 0) := (others => '0');
-    signal pp_hh       : unsigned(24 downto 0) := (others => '0');
+    signal pp_hh       : unsigned(26 downto 0) := (others => '0');
     signal pp_mid      : unsigned(31 downto 0) := (others => '0');
-    signal pp_ll2      : unsigned(35 downto 0) := (others => '0');
-    signal pp_hh2      : unsigned(8 downto 0) := (others => '0');
-    signal pp_hh3      : unsigned(8 downto 0) := (others => '0');
+    signal pp_ll2      : unsigned(33 downto 0) := (others => '0');
+    signal pp_hh2      : unsigned(10 downto 0) := (others => '0');
+    signal pp_hh3      : unsigned(10 downto 0) := (others => '0');
     signal pp_sum      : unsigned(44 downto 0) := (others => '0');
     signal wc_phase    : unsigned(PH_W - 1 downto 0) := (others => '0');
     signal pd_refc     : unsigned(PH_W - 1 downto 0) := (others => '0');
@@ -253,24 +254,24 @@ begin
             end if;
 
             -- Stage 2: partial products
-            pp_ll   <= pd_nsec(17 downto 0)  * RECIP_LO;
-            pp_lh   <= pd_nsec(17 downto 0)  * RECIP_HI;
-            pp_hl   <= pd_nsec(29 downto 18) * RECIP_LO;
-            pp_hh   <= pd_nsec(29 downto 18) * RECIP_HI;
+            pp_ll   <= pd_nsec(16 downto 0)  * RECIP_LO;
+            pp_lh   <= pd_nsec(16 downto 0)  * RECIP_HI;
+            pp_hl   <= pd_nsec(29 downto 17) * RECIP_LO;
+            pp_hh   <= pd_nsec(29 downto 17) * RECIP_HI;
             pd_raw2 <= pd_raw1;
             -- Stage 3
             pp_mid  <= resize(pp_lh, 32) + resize(pp_hl, 32);
             pp_ll2  <= pp_ll;
-            pp_hh2  <= pp_hh(8 downto 0);   -- only bits < 2^45 matter
+            pp_hh2  <= pp_hh(10 downto 0);  -- only bits < 2^45 matter
             pd_raw3 <= pd_raw2;
-            -- Stage 4: ll + mid<<18 (the low 18 bits are ll's alone)
-            pp_sum(17 downto 0)  <= pp_ll2(17 downto 0);
-            pp_sum(44 downto 18) <= pp_ll2(35 downto 18) + pp_mid(26 downto 0);
+            -- Stage 4: ll + mid<<17 (the low 17 bits are ll's alone)
+            pp_sum(16 downto 0)  <= pp_ll2(16 downto 0);
+            pp_sum(44 downto 17) <= resize(pp_ll2(33 downto 17), 28) + pp_mid(27 downto 0);
             pp_hh3  <= pp_hh2;
             pd_raw4 <= pd_raw3;
-            -- Stage 5: + hh<<36 -> Q16 cycles mod 512
-            wc_phase(Q - 1 downto 0)    <= pp_sum(35 downto 20);
-            wc_phase(PH_W - 1 downto Q) <= pp_sum(44 downto 36) + pp_hh3;
+            -- Stage 5: + hh<<34 -> Q16 cycles mod 512
+            wc_phase(13 downto 0)        <= pp_sum(33 downto 20);
+            wc_phase(PH_W - 1 downto 14) <= pp_sum(44 downto 34) + pp_hh3;
             pd_raw5 <= pd_raw4;
             -- Stage 6
             pd_refc <= wc_phase - REF_OFS;

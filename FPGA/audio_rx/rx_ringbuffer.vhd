@@ -172,6 +172,7 @@ architecture Behavioral of rx_ringbuffer is
 
     signal current_packet_sample_index : integer range 0 to 255 := 0;
     signal current_packet_length : std_logic_vector(15 downto 0) := (others => '0');
+    signal packet_end_index : integer range 0 to 2047 := 0;
     signal current_packet_dst_ip : std_logic_vector(31 downto 0) := (others => '0');
     signal current_packet_dst_port : std_logic_vector(15 downto 0) := (others => '0');
     signal current_packet_media_clock : std_logic_vector(31 downto 0) := (others => '0');
@@ -460,6 +461,7 @@ begin
                         when 10 =>
                             -- Latch samples_per_channel, compute write position
                             current_packet_samples_per_channel <= to_integer(unsigned(stream_rd_data_r));
+                            packet_end_index <= to_integer(unsigned(current_packet_length(10 downto 0))) + 14;
                             wr_sample_pos := unsigned(current_packet_media_clock(SAMPLE_IDX_BITS - 1 downto 0))
                                            + resize(cached_delay, SAMPLE_IDX_BITS);
                             wr_addr_sample_base <= wr_sample_pos & to_unsigned(0, SAMPLE_SHIFT);
@@ -502,7 +504,7 @@ begin
                     eth_read_addr_o <= to_unsigned(packet_read_index + 1, 11);
                     packetParserState <= s_readSampleData;
                 when s_readSampleData =>
-                    if packet_read_index >= to_integer(unsigned(current_packet_length)) + 14 then
+                    if packet_read_index >= packet_end_index then
                         packetParserState <= s_End;
                     else
                         -- Write current byte to RAM
