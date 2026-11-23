@@ -240,17 +240,15 @@ begin
     -- comes out of reset muted, so a channel that was never written (unused output, or
     -- a subscribed stream that has not delivered a packet yet) reports muted as well.
     ch_mute_proc: process (sys_clk, reset_n)
-        variable dist : unsigned(SAMPLE_IDX_BITS - 1 downto 0);
     begin
         if (reset_n = '0') then
             mute_channels <= (others => '1');
         elsif (rising_edge(sys_clk)) then
             for c in 0 to global_channel_count - 1 loop
-                dist := ch_last_wr_ptr(c) - unsigned(media_clock_i(SAMPLE_IDX_BITS-1 downto 0));
                 if (ch_wr_stb = '1' and to_integer(ch_wr_ch) = c) then
                     ch_last_wr_ptr(c) <= ch_wr_pos;
                     mute_channels(c)  <= '0';
-                elsif (dist(SAMPLE_IDX_BITS-1) = '1') then
+                elsif (ch_last_wr_ptr(c) = unsigned(media_clock_i(SAMPLE_IDX_BITS-1 downto 0))) then
                     mute_channels(c) <= '1';
                 end if;
             end loop;
@@ -529,7 +527,7 @@ begin
                             -- report channel + sample position to the mute tracker.
                             ch_wr_stb <= '1';
                             ch_wr_ch  <= channel_map(current_read_channel_index);
-                            ch_wr_pos <= wr_addr_sample_base(ADDR_BITS - 1 downto SAMPLE_SHIFT);
+                            ch_wr_pos <= wr_addr_sample_base(ADDR_BITS - 1 downto SAMPLE_SHIFT) + 1;
                             if current_read_channel_index < current_stream_channel_count - 1 then
                                 current_read_channel_index <= current_read_channel_index + 1;
                                 -- Jump to next channel's MSB byte (offset 0) using cached channel_map
