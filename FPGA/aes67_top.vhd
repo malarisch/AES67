@@ -343,7 +343,7 @@ PORT MAP(sys_clk => sys_clk_125MHz_i,
 
 end generate;
 
-mac_linkup_o <= mac_linkup;
+
 
 ptp_inst: entity work.ptp_module
 generic map (
@@ -523,10 +523,24 @@ end generate;
 
 
 
+linkup_detector_gen: if(syscfg.PHY_CONFIG.MIIM_ENABLE = false) generate
+rxdv_link_detector_inst: entity work.rxdv_link_detector
+
+ port map(
+	sys_clk_i => sys_clk_125MHz_i,
+	rst_n_i => rst_n,
+	rx_dv_i => mii_rx_dv_i,
+	second_pulse_i => second_pulse_sys,
+	linkup_o => mac_linkup_o
+);
+
+end generate;
 
 
+mac_linkup_gen: if (syscfg.PHY_CONFIG.MIIM_ENABLE = true) generate
+mac_linkup_o <= mac_linkup;
 
-
+end generate;
 
 
 
