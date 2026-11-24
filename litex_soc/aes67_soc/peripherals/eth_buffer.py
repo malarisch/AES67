@@ -199,13 +199,15 @@ class EthPacketBuffer(LiteXModule, AutoCSR):
         # cycles: the bridge takes its rising edge behind a 2-FF synchroniser
         # in the mac_tx domain (slowest: 2.5 MHz at 10 Mbit/s, 400 ns), and it
         # is low again long before a host can send the next frame.
+        # The request leaves through a register: the decode of the counter
+        # glitches while it counts, and a synchroniser must not see that.
         tx_hold = Signal(8)
         self.comb += [
             self.tx_len.we.eq(self.tx_send.re),
             self.tx_len.dat_w.eq(self.tx_send.r),
-            self.o_tx_request.eq(tx_hold != 0),
         ]
         self.sync += [
+            self.o_tx_request.eq(tx_hold != 0),
             If(self.tx_send.re,
                 tx_hold.eq(255),
             ).Elif(tx_hold != 0,
