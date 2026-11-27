@@ -233,7 +233,7 @@ static int get_rx_streams(struct webapi_request *req)
 	uint32_t rx_underrun = aes67_conn_rx_underrun_mask(
 		(fpga_hal_read_status() & FPGA_HAL_RX_MUTE_MASK) >>
 			FPGA_HAL_RX_MUTE_SHIFT,
-		FPGA_HAL_RX_MUTE_CHANNELS);
+		fpga_hal_rx_mute_channels());
 
 	jo_obj_begin(jo);
 	jo_key(jo, "rx_streams");

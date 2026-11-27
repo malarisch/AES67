@@ -61,6 +61,14 @@ struct spibone_config {
 
 static struct spibone_data spibone_data_inst;
 
+/* Runtime clock override (spibone_set_frequency): the SPI core only
+ * reconfigures the controller when it is handed a different spi_config
+ * object, so a change alternates between two copies of the DT spec. NULL =
+ * the DT spec. Written with the bus lock held. */
+static struct spi_dt_spec spibone_bus_alt[2];
+static const struct spi_dt_spec *spibone_bus_active;
+static uint8_t spibone_bus_alt_idx;
+
 static const struct spibone_config spibone_config_inst = {
 	/* spibone gateware speaks SPI mode 0 (CPOL=0, CPHA=0), MSB first. */
 	.bus = SPI_DT_SPEC_GET(SPIBONE_NODE,
@@ -160,6 +168,8 @@ void spibone_stats_get(struct spibone_stats *out)
 static int spibone_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 {
 	const struct spibone_config *cfg = spibone_get_dev()->config;
+	const struct spi_dt_spec *bus =
+		spibone_bus_active != NULL ? spibone_bus_active : &cfg->bus;
 
 	const struct spi_buf tx_buf = { .buf = (void *)tx, .len = len };
 	const struct spi_buf rx_buf = { .buf = rx, .len = len };
@@ -169,7 +179,7 @@ static int spibone_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 #ifdef CONFIG_SPIBONE_STATS
 	/* Callers hold the bus mutex (see spibone.h contract). */
 	uint32_t t0 = k_cycle_get_32();
-	int ret = spi_transceive_dt(&cfg->bus, &tx_set, &rx_set);
+	int ret = spi_transceive_dt(bus, &tx_set, &rx_set);
 
 	stats.xfer_cyc += k_cycle_get_32() - t0;
 	stats.xfer_bytes += len;
@@ -179,8 +189,35 @@ static int spibone_xfer(const uint8_t *tx, uint8_t *rx, size_t len)
 	}
 	return ret;
 #else
-	return spi_transceive_dt(&cfg->bus, &tx_set, &rx_set);
+	return spi_transceive_dt(bus, &tx_set, &rx_set);
 #endif
+}
+
+uint32_t spibone_get_frequency(void)
+{
+	const struct spibone_config *cfg = spibone_get_dev()->config;
+
+	return spibone_bus_active != NULL ? spibone_bus_active->config.frequency
+					  : cfg->bus.config.frequency;
+}
+
+int spibone_set_frequency(uint32_t hz)
+{
+	const struct spibone_config *cfg = spibone_get_dev()->config;
+	struct spi_dt_spec *next;
+
+	if (hz == 0) {
+		return -EINVAL;
+	}
+
+	spibone_bus_lock();
+	spibone_bus_alt_idx ^= 1;
+	next = &spibone_bus_alt[spibone_bus_alt_idx];
+	*next = cfg->bus;
+	next->config.frequency = hz;
+	spibone_bus_active = next;
+	spibone_bus_unlock();
+	return 0;
 }
 
 int spibone_read_locked(uint32_t addr, uint32_t *val)
@@ -511,6 +548,54 @@ int spibone_read_burst_packed_locked(uint32_t addr, uint8_t *bytes, size_t n)
 
 		addr += 4 * words;
 		n    -= take_total;
+	}
+	return 0;
+}
+
+int spibone_read_words_locked(uint32_t addr, uint32_t *words, size_t n)
+{
+	if (!IS_ENABLED(CONFIG_SPIBONE_BURST)) {
+		for (size_t i = 0; i < n; i++) {
+			int ret = spibone_read_locked(addr + 4 * i, &words[i]);
+
+			if (ret < 0) {
+				return ret;
+			}
+		}
+		return 0;
+	}
+
+	while (n) {
+		size_t chunk = MIN(n, (size_t)PACKED_RD_CHUNK_WORDS);
+		size_t len, i, w;
+		int ret;
+
+		burst_tx[0] = CMD_BURST_READ;
+		sys_put_be32(addr, &burst_tx[1]);
+		sys_put_be16((uint16_t)chunk, &burst_tx[5]);
+		len = 7 + 7 * chunk + BURST_RD_SLACK;
+		memset(&burst_tx[7], 0xff, len - 7);
+
+		ret = spibone_xfer(burst_tx, burst_rx, len);
+		if (ret < 0) {
+			return ret;
+		}
+
+		i = 7;
+		for (w = 0; w < chunk; w++) {
+			while (i < len && burst_rx[i] == 0xff) {
+				i++;
+			}
+			if (i + 5 > len || burst_rx[i] != CMD_READ) {
+				return -ETIMEDOUT;
+			}
+			words[w] = sys_get_be32(&burst_rx[i + 1]);
+			i += 5;
+		}
+
+		addr  += 4 * chunk;
+		words += chunk;
+		n     -= chunk;
 	}
 	return 0;
 }

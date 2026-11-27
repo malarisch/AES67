@@ -114,4 +114,116 @@ ZTEST(fpga_syscfg, test_field_decoding_is_independent)
 		      CONFIG_FPGA_HAL_MOCK_RX_STREAMS);
 }
 
+ZTEST(fpga_syscfg, test_load_bumps_generation)
+{
+	/* The Ethernet drivers re-arm their eth_buf event whenever this
+	 * moves (a reloaded bitstream resets the event enable). */
+	uint32_t before = fpga_hal_syscfg_generation();
+
+	zassert_equal(fpga_hal_syscfg_load(), 0);
+	zassert_equal(fpga_hal_syscfg_generation(), before + 1);
+	zassert_true(fpga_hal_syscfg_generation() != 0,
+		     "0 is reserved for 'no bitstream known yet'");
+}
+
+ZTEST(fpga_syscfg, test_stream_slot_check)
+{
+	zassert_equal(fpga_hal_syscfg_load(), 0);
+
+	/* Slots the emulated gateware implements. */
+	zassert_equal(fpga_hal_stream_slot_check(false, 0, true), 0);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      false, CONFIG_FPGA_HAL_MOCK_TX_STREAMS - 1, true), 0);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      true, CONFIG_FPGA_HAL_MOCK_RX_STREAMS - 1, true), 0);
+
+	/* The config RAM has room, the bitstream has no such slot: an
+	 * active configuration would be silently ignored by the FPGA. The
+	 * limits are per direction (TX 4, RX 3 here). */
+	zassert_equal(fpga_hal_stream_slot_check(
+			      false, CONFIG_FPGA_HAL_MOCK_TX_STREAMS, true),
+		      -ENOTSUP);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      true, CONFIG_FPGA_HAL_MOCK_RX_STREAMS, true),
+		      -ENOTSUP);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      false, FPGA_HAL_STREAM_SLOTS - 1, true), -ENOTSUP);
+
+	/* Clearing is always allowed inside the RAM (stale persisted slot
+	 * of a larger bitstream) ... */
+	zassert_equal(fpga_hal_stream_slot_check(
+			      true, CONFIG_FPGA_HAL_MOCK_RX_STREAMS, false), 0);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      true, FPGA_HAL_STREAM_SLOTS - 1, false), 0);
+	/* ... but never beyond it. */
+	zassert_equal(fpga_hal_stream_slot_check(
+			      true, FPGA_HAL_STREAM_SLOTS, false), -EINVAL);
+	zassert_equal(fpga_hal_stream_slot_check(
+			      false, FPGA_HAL_STREAM_SLOTS, true), -EINVAL);
+}
+
+ZTEST(fpga_syscfg, test_rx_mute_channels_follow_gateware)
+{
+	uint32_t saved_rx;
+
+	zassert_equal(fpga_hal_csr_read(CSR_AES67_CSR_SYSTEM_CFG_RX_ADDR,
+					&saved_rx), 0);
+
+	/* 16 DA channels (prj.conf): the 8-bit mute field is the limit. */
+	zassert_equal(fpga_hal_syscfg_load(), 0);
+	zassert_equal(fpga_hal_rx_mute_channels(), FPGA_HAL_RX_MUTE_CHANNELS);
+
+	/* A 2-channel bitstream has nothing behind mute bits 2..7. */
+	zassert_equal(fpga_hal_csr_write(
+		CSR_AES67_CSR_SYSTEM_CFG_RX_ADDR,
+		PACK(RX, MAX_STREAMS, 2) | PACK(RX, CHANNELS, 2) |
+		PACK(RX, BUFFER_DEPTH, 256)), 0);
+	zassert_equal(fpga_hal_syscfg_load(), 0);
+	zassert_equal(fpga_hal_rx_mute_channels(), 2);
+
+	zassert_equal(fpga_hal_csr_write(CSR_AES67_CSR_SYSTEM_CFG_RX_ADDR,
+					 saved_rx), 0);
+	zassert_equal(fpga_hal_syscfg_load(), 0);
+}
+
+ZTEST(fpga_syscfg, test_eth_buf_handshake_needs_packed_layout)
+{
+	/* The mock has no eth_buf block: neither the packed layout nor the
+	 * single-access handshake may be reported from an address that
+	 * reads back 0. */
+	struct fpga_hal_system_cfg cfg;
+
+	zassert_equal(fpga_hal_read_system_cfg(&cfg), 0);
+	zassert_equal(cfg.eth_buf_bytes_per_word, 1);
+	zassert_false(cfg.eth_buf_fast);
+
+#if defined(CSR_ETH_BUF_CAPS_ADDR) && defined(CSR_ETH_BUF_BYTES_PER_WORD_ADDR)
+	uint32_t saved_caps, saved_bpw;
+
+	zassert_equal(fpga_hal_csr_read(CSR_ETH_BUF_CAPS_ADDR, &saved_caps), 0);
+	zassert_equal(fpga_hal_csr_read(CSR_ETH_BUF_BYTES_PER_WORD_ADDR,
+					&saved_bpw), 0);
+
+	/* caps alone (junk on a legacy bitstream) must not enable it */
+	zassert_equal(fpga_hal_csr_write(CSR_ETH_BUF_CAPS_ADDR, 1), 0);
+	zassert_equal(fpga_hal_read_system_cfg(&cfg), 0);
+	zassert_false(cfg.eth_buf_fast);
+
+	/* packed layout + caps bit 0 */
+	zassert_equal(fpga_hal_csr_write(CSR_ETH_BUF_BYTES_PER_WORD_ADDR, 4), 0);
+	zassert_equal(fpga_hal_read_system_cfg(&cfg), 0);
+	zassert_equal(cfg.eth_buf_bytes_per_word, 4);
+	zassert_true(cfg.eth_buf_fast);
+
+	/* packed layout without the capability */
+	zassert_equal(fpga_hal_csr_write(CSR_ETH_BUF_CAPS_ADDR, 0), 0);
+	zassert_equal(fpga_hal_read_system_cfg(&cfg), 0);
+	zassert_false(cfg.eth_buf_fast);
+
+	zassert_equal(fpga_hal_csr_write(CSR_ETH_BUF_CAPS_ADDR, saved_caps), 0);
+	zassert_equal(fpga_hal_csr_write(CSR_ETH_BUF_BYTES_PER_WORD_ADDR,
+					 saved_bpw), 0);
+#endif
+}
+
 ZTEST_SUITE(fpga_syscfg, NULL, NULL, NULL, NULL, NULL);

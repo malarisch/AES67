@@ -42,6 +42,10 @@ create_clock -name {txclk_i} -period 40.000 -waveform { 0.000 20.000 } [get_port
 create_clock -name {rxclk_i} -period 40.000 -waveform { 0.000 20.000 } [get_ports { rxclk_i }]
 create_clock -name {soc_top:soc_top_inst|wb_bridge_top:wb_bridge_top_inst|aes67_wb_bridge:aes67_wb_bridge_inst|aes67_top:aes67_top_inst|ptp_module:ptp_inst|wallclock:b2v_wallclock|wallclock_clk_div:u_clk_div|clocks_o.clk_64fs.bclk} -period 81.779 -waveform { 0.000 40.889 } [get_registers {soc_top:soc_top_inst|wb_bridge_top:wb_bridge_top_inst|aes67_wb_bridge:aes67_wb_bridge_inst|aes67_top:aes67_top_inst|ptp_module:ptp_inst|wallclock:b2v_wallclock|wallclock_clk_div:u_clk_div|clocks_o.clk_64fs.bclk}]
 
+set_input_delay  -clock {rxclk_i} -max 30.0 [get_ports {phy0rx[*] crsdv[0]}]
+set_input_delay  -clock {rxclk_i} -min 10.0 [get_ports {phy0rx[*] crsdv[0]}]
+set_output_delay -clock {txclk_i} -max 15.0 [get_ports {phy0tx[*] phy1tx[*] phy2tx[*] phy3tx[*] txen[*]}]
+set_output_delay -clock {txclk_i} -min  0.0 [get_ports {phy0tx[*] phy1tx[*] phy2tx[*] phy3tx[*] txen[*]}]
 
 #**************************************************************
 # Create Generated Clock
@@ -104,12 +108,21 @@ create_clock -name {vcxo_mclk} -period 40.690 -waveform { 0.000 20.345 } [get_po
 set_clock_groups -asynchronous -group [get_clocks {vcxo_mclk}]
 set_false_path -from [get_registers {*aes67_csr*storage*}] 
 set_false_path -from [get_registers {*aes67soc_reset_storage*}] 
-set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|rx_overflow_reg*}] 
-set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|rx_valid_reg*}] 
-set_false_path -to [get_registers {*eth_buf_rx_valid_meta*}]
-set_false_path -to [get_registers {*eth_buf_rx_len_latched*}]
-set_false_path -from [get_registers {*eth_buf_tx_len*storage*}] 
-set_false_path -from [get_registers {*eth_buf_rx_ack*storage*}] 
+# --- Ethernet packet buffer bridge RX ring (enet_rx_clk <-> litex_sys_clk) ---
+# Writer (mac_rx) and reader (litex_sys_clk) pointers cross via toggle
+# handshakes: the published pointer bus is held stable until the other side
+# acks, the request/ack toggles go through 2-FF synchronisers (*_meta).
+# rx_valid / rx_len / rx_ack are litex_sys_clk-internal now (no CDC).
+set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|wp_pub[*]}]
+set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|rp_pub[*]}]
+set_false_path -to   [get_registers {*litex_eth_buffer_bridge_inst|wp_req_meta}]
+set_false_path -to   [get_registers {*litex_eth_buffer_bridge_inst|wp_ack_meta}]
+set_false_path -to   [get_registers {*litex_eth_buffer_bridge_inst|rp_req_meta}]
+set_false_path -to   [get_registers {*litex_eth_buffer_bridge_inst|rp_ack_meta}]
+set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|rx_overflow_reg*}]
+
+# TX buffer length crossing litex_sys_clk -> mac_tx
+set_false_path -from [get_registers {*eth_buf_tx_len*storage*}]
 
 
 #**************************************************************

@@ -7,9 +7,18 @@ if(CONFIG_FPGA_HAL_SPI OR CONFIG_FPGA_HAL_MOCK)
 
   # No CPU SoC (external MCU / mock): the register map comes straight from
   # the aes67_bridge LiteX build (the same absolute addresses every host
-  # uses).
-  set(LITEX_BRIDGE_INC
-      "${CMAKE_CURRENT_SOURCE_DIR}/../../../../litex_soc/build/aes67_bridge/software/include")
+  # uses). The addresses shift with the generate.py CSR flags, so the
+  # headers must be the ones of the bitstream this image is for:
+  # -DAES67_BRIDGE_BUILD_DIR=<dir> selects another generate.py output
+  # directory than litex_soc/build/aes67_bridge (relative to the app dir).
+  if(AES67_BRIDGE_BUILD_DIR)
+    get_filename_component(_bridge_dir "${AES67_BRIDGE_BUILD_DIR}" ABSOLUTE
+                           BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+  else()
+    set(_bridge_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../../litex_soc/build/aes67_bridge")
+  endif()
+  set(LITEX_BRIDGE_INC "${_bridge_dir}/software/include")
+  message(STATUS "AES67: aes67_bridge CSR headers from ${LITEX_BRIDGE_INC}")
   if(NOT EXISTS "${LITEX_BRIDGE_INC}/generated/csr.h")
     message(FATAL_ERROR
       "aes67_bridge generated headers not found at ${LITEX_BRIDGE_INC}.\n"

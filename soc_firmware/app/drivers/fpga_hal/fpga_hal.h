@@ -46,6 +46,12 @@ extern "C" {
 #define FPGA_HAL_RX_MUTE_MASK        (0xFFUL << FPGA_HAL_RX_MUTE_SHIFT)
 #define FPGA_HAL_RX_MUTE_CHANNELS    8
 
+/* Stream config RAMs: 32 bytes per slot, 10-bit RAM address -> 32 slots per
+ * direction (litex_soc stream_cfg.py). The slots a bitstream implements are
+ * in its system_cfg; see fpga_hal_stream_slot_check(). */
+#define FPGA_HAL_STREAM_SLOTS        32
+#define FPGA_HAL_STREAM_SLOT_BYTES   32
+
 /* ---- Control flags (backend-independent) ---- */
 #define FPGA_HAL_CTRL_PPB_START       BIT(0)
 #define FPGA_HAL_CTRL_RESET_WALLCLOCK BIT(1)
@@ -155,7 +161,12 @@ int fpga_hal_write_ptp_gm_quality(uint8_t priority1, uint8_t priority2,
 /**
  * @brief Write TX stream configuration to the FPGA.
  *
- * @param stream_id        Stream index (0..7).
+ * The config RAM has room for FPGA_HAL_STREAM_SLOTS slots; how many the
+ * loaded bitstream implements is its system_cfg (tx_max_streams). An
+ * active configuration for a slot beyond that is rejected with -ENOTSUP
+ * (the FPGA would silently ignore the write); clearing one is allowed.
+ *
+ * @param stream_id        Stream index (0..FPGA_HAL_STREAM_SLOTS-1).
  * @param dst_ip           Destination IP (network byte order).
  * @param channel_count    Number of channels (1..8).
  * @param samples_per_pkt  Samples per packet per channel.
@@ -175,7 +186,9 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 /**
  * @brief Write RX stream configuration to the FPGA.
  *
- * @param stream_id            Stream index (0..N).
+ * Slot limits as for fpga_hal_write_tx_stream_config() (rx_max_streams).
+ *
+ * @param stream_id            Stream index (0..FPGA_HAL_STREAM_SLOTS-1).
  * @param dst_ip               Destination IP to match (multicast group).
  * @param dst_port             Destination UDP port to match (host byte order).
  * @param ch_map               Output channel map.
@@ -270,6 +283,12 @@ struct fpga_hal_system_cfg {
 	 * word (4 on packed gateware; 1 on legacy builds, whose eth_buf CSR
 	 * block has no bytes_per_word register). */
 	uint8_t  eth_buf_bytes_per_word;
+	/* eth_buf with the single-access frame handshake (caps bit 0):
+	 * rx_head (valid + length in one read), rx_pop, tx_send and the
+	 * level event rx_level. Only ever set together with the packed
+	 * layout. Without it the hosts use rx_ready / rx_len / rx_ack,
+	 * tx_len + the ctrl request pulse and the edge-latched event. */
+	bool     eth_buf_fast;
 };
 
 /**
@@ -307,6 +326,56 @@ bool fpga_hal_ptp_in_software(void);
  * without the eth_buf bytes_per_word CSR; 4 on packed gateware.
  */
 uint8_t fpga_hal_eth_buf_bytes_per_word(void);
+
+/**
+ * @brief Convenience: cached eth_buf single-access handshake capability
+ *        (false before the first syscfg load and on gateware without it).
+ */
+bool fpga_hal_eth_buf_fast(void);
+
+/**
+ * @brief Bring-up aid: force the legacy eth_buf frame handshake although
+ *        the bitstream offers the single-access one (the legacy registers
+ *        keep working next to it), or go back to following the bitstream.
+ *
+ * Bumps the syscfg generation so the Ethernet driver re-arms its event.
+ * For A/B comparisons on hardware ("fpga handshake"); not persistent.
+ */
+void fpga_hal_eth_buf_force_legacy(bool legacy);
+
+/**
+ * @brief Number of successful fpga_hal_syscfg_load() calls so far.
+ *
+ * Drivers whose FPGA-side setup depends on the loaded bitstream (the
+ * Ethernet drivers' eth_buf event enable) compare this against the value
+ * they last set up for, and redo the setup when it moved: 0 means "no
+ * FPGA yet", every reload of the bitstream bumps it.
+ */
+uint32_t fpga_hal_syscfg_generation(void);
+
+/**
+ * @brief Output channels the RX underrun-mute field is meaningful for.
+ *
+ * The status field covers channels 0..FPGA_HAL_RX_MUTE_CHANNELS-1, but a
+ * bitstream with fewer DA channels has nothing behind the upper bits:
+ * min(field width, system_cfg rx_channels), or the field width before the
+ * first syscfg load. Pass this to aes67_conn_rx_underrun_mask() so a
+ * stream mapped only to channels the gateware lacks reads as "unknown"
+ * instead of following bits that mean nothing (as the Rust stack does).
+ */
+uint8_t fpga_hal_rx_mute_channels(void);
+
+/**
+ * @brief Check a stream slot against the loaded gateware.
+ *
+ * @param rx         true: RX direction, false: TX.
+ * @param stream_id  Slot index.
+ * @param activate   true for an active configuration, false for a clear.
+ * @return 0 if the slot may be written; -EINVAL beyond the config RAM;
+ *         -ENOTSUP for an active configuration of a slot the bitstream
+ *         does not implement (not checked before the first syscfg load).
+ */
+int fpga_hal_stream_slot_check(bool rx, uint8_t stream_id, bool activate);
 
 /* ========================================================================
  * Status reads

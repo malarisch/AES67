@@ -530,7 +530,8 @@ begin
     );
     litex_eth_buffer_bridge_inst: entity work.litex_eth_buffer_bridge
      generic map(
-        ADD_RX_TIMESTAMP => syscfg.PTP_IN_SOFTWARE
+        ADD_RX_TIMESTAMP => syscfg.PTP_IN_SOFTWARE,
+        RX_RING_SIZE => syscfg.MCU_RX_RING_SIZE
      )
      port map(
         buf_rx_rd_addr_i => mcu_buf_rx_rd_addr,

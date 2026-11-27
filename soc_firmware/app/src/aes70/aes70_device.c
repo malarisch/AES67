@@ -199,7 +199,8 @@ static const struct oca_kind kind_u16_act = {
 static const struct oca_prop props_i32_act[] = {
 	{ 5, 1, OCA_VT_I32, 1, 2, OCA_PF_RANGE | OCA_PF_NOTIFY },
 };
-static const struct oca_kind kind_i32_act = {
+/* Only the Auracast card objects use it (CONFIG_AURACAST_CARD). */
+static const __maybe_unused struct oca_kind kind_i32_act = {
 	.name = "OcaInt32Actuator", .class_id = cid_i32_act, .class_id_len = 5,
 	.class_version = 3, .base = OCA_BASE_WORKER,
 	.props = props_i32_act, .nprops = 1,

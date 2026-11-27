@@ -42,7 +42,7 @@ if FPGA_HAL_MOCK
 
 config FPGA_HAL_MOCK_TX_STREAMS
 	int "Mock gateware: TX stream slots"
-	range 0 8
+	range 0 32
 	default 8
 
 config FPGA_HAL_MOCK_TX_CHANNELS
@@ -52,7 +52,7 @@ config FPGA_HAL_MOCK_TX_CHANNELS
 
 config FPGA_HAL_MOCK_RX_STREAMS
 	int "Mock gateware: RX stream slots"
-	range 0 8
+	range 0 32
 	default 8
 
 config FPGA_HAL_MOCK_RX_CHANNELS

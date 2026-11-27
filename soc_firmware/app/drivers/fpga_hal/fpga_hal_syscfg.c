@@ -28,6 +28,11 @@ LOG_MODULE_REGISTER(fpga_syscfg, LOG_LEVEL_INF);
 
 static struct fpga_hal_system_cfg syscfg_cache;
 static bool syscfg_loaded;
+static uint32_t syscfg_generation;
+static bool eth_buf_force_legacy;
+
+/* eth_buf caps register, bit 0 (litex_soc eth_buffer.py ETH_BUF_CAP_FAST) */
+#define ETH_BUF_CAP_FAST BIT(0)
 
 #ifdef CSR_AES67_CSR_SYSTEM_CFG_FLAGS_ADDR
 
@@ -78,6 +83,22 @@ int fpga_hal_read_system_cfg(struct fpga_hal_system_cfg *cfg)
 	}
 #endif
 
+	/* Single-access frame handshake. Appended to the eth_buf block: on
+	 * older gateware the address reads as 0 (not there). Tied to the
+	 * packed layout like in the kernel driver — a legacy bitstream can
+	 * return junk here. */
+	cfg->eth_buf_fast = false;
+#ifdef CSR_ETH_BUF_CAPS_ADDR
+	if (cfg->eth_buf_bytes_per_word == 4) {
+		uint32_t caps;
+
+		if (fpga_hal_csr_read(CSR_ETH_BUF_CAPS_ADDR, &caps) == 0 &&
+		    (caps & ETH_BUF_CAP_FAST) != 0) {
+			cfg->eth_buf_fast = true;
+		}
+	}
+#endif
+
 	return 0;
 }
 
@@ -103,16 +124,18 @@ int fpga_hal_syscfg_load(void)
 
 	syscfg_cache = cfg;
 	syscfg_loaded = true;
+	syscfg_generation++;
 
 	LOG_INF("FPGA build config: PTP=%s%s metering=%s "
 		"RX %u streams/%u ch/depth %u, TX %u streams/%u ch/depth %u, "
-		"eth_buf %u B/word",
+		"eth_buf %u B/word, %s handshake",
 		cfg.ptp_in_software ? "software" : "hardware",
 		cfg.static_ptp_config ? " (static servo cfg)" : "",
 		cfg.metering ? "on" : "off",
 		cfg.rx_max_streams, cfg.rx_channels, cfg.rx_buffer_depth,
 		cfg.tx_max_streams, cfg.tx_channels, cfg.tx_buffer_depth,
-		cfg.eth_buf_bytes_per_word);
+		cfg.eth_buf_bytes_per_word,
+		cfg.eth_buf_fast ? "single-access" : "legacy");
 	return 0;
 }
 
@@ -136,4 +159,51 @@ uint8_t fpga_hal_eth_buf_bytes_per_word(void)
 	/* Before the first load (and on legacy gateware) the cache holds 0:
 	 * treat anything but the packed layout as legacy byte packing. */
 	return syscfg_cache.eth_buf_bytes_per_word == 4 ? 4 : 1;
+}
+
+bool fpga_hal_eth_buf_fast(void)
+{
+	return syscfg_cache.eth_buf_fast && !eth_buf_force_legacy;
+}
+
+void fpga_hal_eth_buf_force_legacy(bool legacy)
+{
+	eth_buf_force_legacy = legacy;
+	/* the Ethernet driver re-arms its eth_buf event on a new generation */
+	syscfg_generation++;
+}
+
+uint32_t fpga_hal_syscfg_generation(void)
+{
+	return syscfg_generation;
+}
+
+int fpga_hal_stream_slot_check(bool rx, uint8_t stream_id, bool activate)
+{
+	uint8_t max;
+
+	if (stream_id >= FPGA_HAL_STREAM_SLOTS) {
+		return -EINVAL;
+	}
+	/* Clearing is never refused, so a stale slot of an earlier (larger)
+	 * bitstream can still be removed; before the first load the limits
+	 * are unknown. */
+	if (!activate || !syscfg_loaded) {
+		return 0;
+	}
+	max = rx ? syscfg_cache.rx_max_streams : syscfg_cache.tx_max_streams;
+	if (stream_id >= max) {
+		LOG_WRN("%s stream slot %u not implemented by the loaded "
+			"gateware (%u slot(s))", rx ? "RX" : "TX", stream_id, max);
+		return -ENOTSUP;
+	}
+	return 0;
+}
+
+uint8_t fpga_hal_rx_mute_channels(void)
+{
+	if (!syscfg_loaded) {
+		return FPGA_HAL_RX_MUTE_CHANNELS;
+	}
+	return MIN(syscfg_cache.rx_channels, FPGA_HAL_RX_MUTE_CHANNELS);
 }

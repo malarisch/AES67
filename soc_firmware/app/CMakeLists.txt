@@ -58,7 +58,16 @@ if(_litex_target)
     # bridge is mapped into the CPU address space at the same absolute addresses
     # its headers use, so we merge them into one include tree the firmware
     # consumes via <generated/csr.h>.
-    set(LITEX_BRIDGE_DIR  "${CMAKE_CURRENT_SOURCE_DIR}/../../litex_soc/build/aes67_bridge")
+    # AES67_BRIDGE_BUILD_DIR (-DAES67_BRIDGE_BUILD_DIR=<dir>) points the
+    # build at another generate.py output of the aes67_bridge target, e.g.
+    # one generated with the CSR flags of a particular bitstream
+    # (--no-servo-csr, --no-hw-ptp-csr, ...) or for another vendor family.
+    if(AES67_BRIDGE_BUILD_DIR)
+        get_filename_component(LITEX_BRIDGE_DIR "${AES67_BRIDGE_BUILD_DIR}" ABSOLUTE
+                               BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+    else()
+        set(LITEX_BRIDGE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../litex_soc/build/aes67_bridge")
+    endif()
     set(LITEX_BRIDGE_JSON "${LITEX_BRIDGE_DIR}/csr.json")
     if(NOT EXISTS "${LITEX_BRIDGE_JSON}")
         message(FATAL_ERROR

@@ -31,7 +31,7 @@ int webapi_read_fpga_metrics(struct ui_fpga_metrics *m)
 
 	/* derived: stream is in underrun when all its channels are muted */
 	m->rx_underrun = aes67_conn_rx_underrun_mask(rx_mute,
-						     FPGA_HAL_RX_MUTE_CHANNELS);
+						     fpga_hal_rx_mute_channels());
 	/* The FPGA also reports every unused output as muted: show only the
 	 * channels an active stream should be feeding. */
 	m->rx_mute     = rx_mute & aes67_conn_rx_used_channels();

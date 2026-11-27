@@ -469,15 +469,134 @@ static int cmd_poke(const struct shell *sh, size_t argc, char **argv)
 	return 0;
 }
 
+#ifdef CONFIG_FPGA_HAL_SPI
+#include "../spibone/spibone.h"
+#include "../eth_litex/eth_litex.h"
+#include <zephyr/random/random.h>
+
+/* fpga spi [<hz> [<iterations>]]: set the spibone SPI clock and run a link
+ * test at it. Each iteration writes a random word to the AES67 scratch
+ * register and reads it back (single write + single read), then reads the
+ * wallclock/TX-timestamp block as one 5-word burst and the same registers
+ * singly: the upper wallclock seconds and the build configuration read with
+ * it must agree. Long bursts are covered by real traffic (ethspi FCS
+ * counters). */
+static int cmd_spi(const struct shell *sh, size_t argc, char **argv)
+{
+	uint32_t n = 2000, saved, bad_rt = 0, bad_burst = 0, bus_err = 0;
+	int64_t t0;
+
+	if (argc > 1) {
+		int ret = spibone_set_frequency(strtoul(argv[1], NULL, 0));
+
+		if (ret < 0) {
+			shell_error(sh, "set frequency failed: %d", ret);
+			return ret;
+		}
+	}
+	if (argc > 2) {
+		n = strtoul(argv[2], NULL, 0);
+	}
+	shell_print(sh, "spibone clock: %u Hz (requested)", spibone_get_frequency());
+	if (argc < 2) {
+		return 0;
+	}
+
+	t0 = k_uptime_get();
+	(void)spibone_read(CSR_AES67_CSR_SCRATCH_ADDR, &saved);
+	for (uint32_t i = 0; i < n; i++) {
+		uint32_t pat = sys_rand32_get(), rb = 0, w[5], hi = 0, cfgw = 0, cfgr = 0;
+		int ret;
+
+		/* per iteration under the lock, released in between so the
+		 * Ethernet threads keep running (at a clock that works) */
+		spibone_bus_lock();
+		ret = spibone_write_locked(CSR_AES67_CSR_SCRATCH_ADDR, pat);
+		if (ret == 0) {
+			ret = spibone_read_locked(CSR_AES67_CSR_SCRATCH_ADDR, &rb);
+		}
+		if (ret < 0) {
+			bus_err++;
+		} else if (rb != pat) {
+			bad_rt++;
+		}
+
+		ret = spibone_read_words_locked(
+			CSR_AES67_CSR_WALLCLOCK_SECONDS_IN_LO_ADDR, w, 5);
+		if (ret == 0) {
+			ret = spibone_read_locked(
+				CSR_AES67_CSR_WALLCLOCK_SECONDS_IN_HI_ADDR, &hi);
+		}
+		/* static words in burst vs. single access */
+		if (ret == 0) {
+			ret = spibone_read_words_locked(
+				CSR_AES67_CSR_SYSTEM_CFG_FLAGS_ADDR, &w[2], 3);
+		}
+		if (ret == 0) {
+			ret = spibone_read_locked(CSR_AES67_CSR_SYSTEM_CFG_RX_ADDR,
+						  &cfgr);
+			cfgw = w[3];
+		}
+		spibone_bus_unlock();
+		if (ret < 0) {
+			bus_err++;
+		} else if (w[1] != hi || cfgw != cfgr || cfgr == 0 ||
+			   cfgr == 0xFFFFFFFFu) {
+			bad_burst++;
+		}
+	}
+	(void)spibone_write(CSR_AES67_CSR_SCRATCH_ADDR, saved);
+
+	shell_print(sh, "%u iterations in %lld ms: bus errors %u, scratch "
+		    "mismatches %u, burst mismatches %u", n,
+		    k_uptime_get() - t0, bus_err, bad_rt, bad_burst);
+	return (bus_err | bad_rt | bad_burst) ? -EIO : 0;
+}
+#endif /* CONFIG_FPGA_HAL_SPI */
+
+static int cmd_handshake(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc > 1) {
+		if (strcmp(argv[1], "legacy") == 0) {
+			fpga_hal_eth_buf_force_legacy(true);
+		} else if (strcmp(argv[1], "auto") == 0) {
+			fpga_hal_eth_buf_force_legacy(false);
+		} else {
+			shell_error(sh, "usage: fpga handshake [auto|legacy]");
+			return -EINVAL;
+		}
+	}
+	shell_print(sh, "eth_buf frame handshake: %s (gateware %s it)",
+		    fpga_hal_eth_buf_fast() ? "single access" : "legacy",
+		    fpga_hal_syscfg()->eth_buf_fast ? "offers" : "does not offer");
+	return 0;
+}
+
 /* Body compiled out (not the function) so the SHELL_COND_CMD ternary below
  * always has a symbol to reference. */
 static int cmd_jtag(const struct shell *sh, size_t argc, char **argv)
 {
-	ARG_UNUSED(argc);
-	ARG_UNUSED(argv);
-
 #ifdef CONFIG_AES67_FPGA_JTAG
 	uint8_t bsc[76];
+
+	if (argc > 1 && strcmp(argv[1], "reload") == 0) {
+#ifdef CONFIG_AES67_FPGA_JTAG_BOOT_LOAD
+		/* Bring-up aid: push the embedded bitstream again without
+		 * rebooting. The FPGA comes back with every reset domain held
+		 * and all registers at their reset values - the running node
+		 * is NOT re-initialised, reboot afterwards for normal use. */
+		int ret = fpga_jtag_reload(NULL, NULL);
+
+		shell_print(sh, "JTAG reload: %d, USERCODE 0x%08X, CRC_ERROR %s",
+			    ret, fpga_jtag_read_usercode(),
+			    fpga_jtag_crc_error() ? "ASSERTED" : "clear");
+		return ret;
+#else
+		shell_error(sh, "no embedded bitstream (AES67_FPGA_JTAG_BOOT_LOAD)");
+		return -ENOTSUP;
+#endif
+	}
+
 	enum fpga_jtag_health h = fpga_jtag_health_check();
 	int bits = fpga_jtag_sample_boundary(bsc, sizeof(bsc));
 
@@ -524,8 +643,18 @@ SHELL_STATIC_SUBCMD_SET_CREATE(fpga_cmds,
 	SHELL_CMD(ctrl,     &fpga_ctrl_cmds, "Control-bit set/clear/list.", NULL),
 	SHELL_CMD_ARG(adda, NULL, "AD/DA nRST control. Usage: fpga adda <0|1>", cmd_adda, 2, 0),
 	SHELL_CMD(meter,    NULL, "Read metering registers (and clear sticky bits).", cmd_meter),
+#ifdef CONFIG_FPGA_HAL_SPI
+	SHELL_CMD_ARG(spi, NULL,
+		"Show / set the spibone SPI clock and test the link at it "
+		"(bring-up). Usage: fpga spi [<hz> [<iterations>]]",
+		cmd_spi, 1, 2),
+#endif
+	SHELL_CMD_ARG(handshake, NULL,
+		"Show / force the eth_buf frame handshake (bring-up A/B). "
+		"Usage: fpga handshake [auto|legacy]", cmd_handshake, 1, 1),
 	SHELL_COND_CMD(CONFIG_AES67_FPGA_JTAG, jtag, NULL,
-		"JTAG health check (IDCODE, USERCODE, CRC_ERROR sample).",
+		"JTAG health check (IDCODE, USERCODE, CRC_ERROR sample). "
+		"'fpga jtag reload' pushes the embedded bitstream again.",
 		cmd_jtag),
 	SHELL_CMD_ARG(tx,   NULL,
 		"Configure TX stream. Usage: fpga tx <stream> <dst_ip> <ch_cnt> <spp> <ssrc> [ch_id …]",

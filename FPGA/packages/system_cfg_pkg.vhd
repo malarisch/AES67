@@ -68,6 +68,8 @@ package system_cfg_pkg is
         PTP_MOVING_AVERAGE_DEPTH : natural;
 
         ENABLE_METERING : boolean;
+
+        MCU_RX_RING_SIZE : natural;
     end record;
     function system_cfg_to_vector (cfg : in t_global_system_cfg) return std_logic_vector;    
     -- Same config with the MCLK taken from the board's VCXO instead of the
@@ -289,7 +291,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 2048
     );
     constant global_system_cfg_lo : t_global_system_cfg := (
         CLK_IN_SPEED => 25,
@@ -301,7 +304,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 2048
     );
     constant global_system_cfg_rn2io : t_global_system_cfg := (
         CLK_IN_SPEED => 25,
@@ -313,7 +317,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 4096
     );
     constant global_system_cfg_cyc : t_global_system_cfg := (
         CLK_IN_SPEED => 12,
@@ -325,7 +330,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 2048
     );
     constant global_system_cfg_c006 : t_global_system_cfg := (
         CLK_IN_SPEED => 50,
@@ -337,7 +343,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 2048
     );
     -- Integration core: 100 MHz sys_clk fed directly (no PLL), RMII
     -- without MIIM, 8 in / 8 out TDM8, spibone control. For an external
@@ -352,7 +359,8 @@ package system_cfg_pkg is
         STATIC_PTP_CONFIG => true,
         PTP_IN_SOFTWARE => true,
         ENABLE_METERING => false,
-        PTP_MOVING_AVERAGE_DEPTH => 4
+        PTP_MOVING_AVERAGE_DEPTH => 4,
+        MCU_RX_RING_SIZE => 2048
     );
 
 end package;

@@ -10,8 +10,9 @@
  *   MISO = GPIO13
  *   CS   = GPIO10
  *   IRQ  = GPIO9  (FPGA mcu_irq_o — active high while an RX frame waits)
- * Bus speed starts at 10 MHz for bring-up; raise after signal integrity
- * is validated.
+ * Bus speed 10 MHz: measured error-free up to 13.33 MHz on the cyc2 board
+ * (2026-11-24, `fpga spi <hz>`), 16 MHz fails (MISO too late for the bridge's
+ * 75 MHz sampling), so 10 MHz keeps margin below the last working step.
  *
  * ADDA / analog card (placeholders — update to match the hardware):
  *   I2C SDA   = GPIO1  (board default i2c0 pinmux)
@@ -125,7 +126,7 @@
 	fpga_spi: fpga@0 {
 		compatible = "aes67,spibone";
 		reg = <0>;
-		spi-max-frequency = <2000000>;
+		spi-max-frequency = <10000000>;
 		/* mcu_irq_o is driven active-HIGH by the FPGA (eth_buf
 		 * RX-ready event). Getting this wrong makes the RX thread
 		 * spin on an idle line. */

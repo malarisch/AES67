@@ -106,6 +106,11 @@ int fpga_hal_write_ptp_config(uint8_t time_source,
 			      int8_t log_msg_interval,
 			      int8_t log_announce_interval)
 {
+	/* The registers of the FPGA's own PTP stack are absent from a bridge
+	 * generated with --no-hw-ptp-csr (software-PTP-only gateware): the
+	 * setters then succeed without effect, the getters report 0 — what
+	 * these registers amount to on software-PTP gateware anyway. */
+#if AES67_HAVE_HW_PTP_CSRS
 	int ret;
 
 	spibone_bus_lock();
@@ -120,19 +125,27 @@ int fpga_hal_write_ptp_config(uint8_t time_source,
 	}
 	spibone_bus_unlock();
 	return ret;
+#else
+	ARG_UNUSED(time_source);
+	ARG_UNUSED(log_msg_interval);
+	ARG_UNUSED(log_announce_interval);
+	return 0;
+#endif
 }
 
 bool fpga_hal_read_ptp_leader_id(uint8_t leader_clock_id[8])
 {
-	uint32_t id_lo, id_hi;
-	int ret;
+	uint32_t id_lo = 0, id_hi = 0;
+	int ret = 0;
 
+#if AES67_HAVE_HW_PTP_CSRS
 	spibone_bus_lock();
 	ret = spibone_read_locked(CSR_AES67_CSR_PTP_LEADER_ID_LO_ADDR, &id_lo);
 	if (ret == 0) {
 		ret = spibone_read_locked(CSR_AES67_CSR_PTP_LEADER_ID_HI_ADDR, &id_hi);
 	}
 	spibone_bus_unlock();
+#endif
 
 	if (ret < 0) {
 		memset(leader_clock_id, 0, 8);
@@ -154,6 +167,7 @@ bool fpga_hal_read_ptp_leader_id(uint8_t leader_clock_id[8])
 int fpga_hal_write_ptp_gm_quality(uint8_t priority1, uint8_t priority2,
 				  uint8_t clock_class, uint8_t clock_accuracy)
 {
+#if AES67_HAVE_HW_PTP_CSRS
 	int ret;
 
 	spibone_bus_lock();
@@ -170,14 +184,36 @@ int fpga_hal_write_ptp_gm_quality(uint8_t priority1, uint8_t priority2,
 	}
 	spibone_bus_unlock();
 	return ret;
+#else
+	ARG_UNUSED(priority1);
+	ARG_UNUSED(priority2);
+	ARG_UNUSED(clock_class);
+	ARG_UNUSED(clock_accuracy);
+	return 0;
+#endif
 }
 
 /* ---- Stream config RAMs ----
  *
  * One config byte per 32-bit Wishbone word (byte i of stream s at word index
  * s*32 + i), so a stream's record is one auto-incrementing burst write.
+ * Up to FPGA_HAL_STREAM_SLOTS slots (10-bit RAM address); the slots a
+ * bitstream implements are checked against its system_cfg.
  * Byte layouts identical to eth_litex.c / the Rust aes67-config crate.
  */
+
+/* Byte address of a stream slot, or 0 if it lies outside the memory region
+ * of the generated map (headers of gateware with the older 8-slot RAMs). */
+static uint32_t stream_slot_addr(uint32_t base, uint32_t region_size,
+				 uint8_t stream_id, size_t len)
+{
+	uint32_t off = ((uint32_t)stream_id * FPGA_HAL_STREAM_SLOT_BYTES) << 2;
+
+	if (off + ((uint32_t)len << 2) > region_size) {
+		return 0;
+	}
+	return base + off;
+}
 
 int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 				    const struct in_addr *dst_ip,
@@ -189,13 +225,22 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 {
 	uint8_t buf[20];
 	const uint8_t *ip = (const uint8_t *)&dst_ip->s_addr;
+	uint32_t addr = stream_slot_addr(TX_STREAM_CFG_BASE, TX_STREAM_CFG_SIZE,
+					 stream_id, sizeof(buf));
+	int ret;
 
-	if (stream_id > 7 || num_ch_ids > 8) {
+	if (addr == 0 || num_ch_ids > 8) {
 		return -EINVAL;
+	}
+	ret = fpga_hal_stream_slot_check(false, stream_id,
+					 dst_ip->s_addr != 0 &&
+					 channel_count > 0 && samples_per_pkt > 0);
+	if (ret < 0) {
+		return ret;
 	}
 
 	memset(buf, 0, sizeof(buf));
-	buf[0] = stream_id & 0x07;
+	buf[0] = stream_id;
 	buf[1] = ip[0];
 	buf[2] = ip[1];
 	buf[3] = ip[2];
@@ -211,8 +256,7 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 	buf[18] = (uint8_t)(ssrc >> 8);
 	buf[19] = (uint8_t)(ssrc);
 
-	return spibone_write_burst(TX_STREAM_CFG_BASE + (((uint32_t)stream_id * 32) << 2),
-				   buf, sizeof(buf));
+	return spibone_write_burst(addr, buf, sizeof(buf));
 }
 
 int fpga_hal_write_rx_stream_config(uint8_t stream_id,
@@ -225,6 +269,17 @@ int fpga_hal_write_rx_stream_config(uint8_t stream_id,
 {
 	uint8_t buf[17];
 	const uint8_t *ip = (const uint8_t *)&dst_ip->s_addr;
+	uint32_t addr = stream_slot_addr(RX_STREAM_CFG_BASE, RX_STREAM_CFG_SIZE,
+					 stream_id, sizeof(buf));
+	int ret;
+
+	if (addr == 0) {
+		return -EINVAL;
+	}
+	ret = fpga_hal_stream_slot_check(true, stream_id, dst_ip->s_addr != 0);
+	if (ret < 0) {
+		return ret;
+	}
 
 	memset(buf, 0, sizeof(buf));
 	buf[0] = ip[0];
@@ -240,8 +295,7 @@ int fpga_hal_write_rx_stream_config(uint8_t stream_id,
 	buf[15] = output_delay;
 	buf[16] = samples_per_channel;
 
-	return spibone_write_burst(RX_STREAM_CFG_BASE + (((uint32_t)stream_id * 32) << 2),
-				   buf, sizeof(buf));
+	return spibone_write_burst(addr, buf, sizeof(buf));
 }
 
 /* ---- Control register ---- */
@@ -389,24 +443,32 @@ uint32_t fpga_hal_read_status(void)
 
 int32_t fpga_hal_read_path_delay(void)
 {
-	/* Always in the bridge CSR map; a software-PTP FPGA reads 0 and the
+	/* A software-PTP FPGA reads 0 (or has no such register) and the
 	 * caller sources the value from the Zephyr PTP stack instead. */
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t val;
 
 	if (spibone_read(CSR_AES67_CSR_PTP_PATH_DELAY_ADDR, &val) < 0) {
 		return 0;
 	}
 	return (int32_t)val;
+#else
+	return 0;
+#endif
 }
 
 int32_t fpga_hal_read_ptp_offset(void)
 {
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t val;
 
 	if (spibone_read(CSR_AES67_CSR_PTP_OFFSET_ADDR, &val) < 0) {
 		return 0;
 	}
 	return (int32_t)val;
+#else
+	return 0;
+#endif
 }
 
 bool fpga_hal_read_ppb_counts(uint32_t *wc_count, uint32_t *pll_count)
@@ -447,7 +509,8 @@ int fpga_hal_write_ptp_tuning(const struct fpga_hal_ptp_tuning *t)
 
 	spibone_bus_lock();
 	/* Servo tuning CSRs exist only when the aes67_bridge is built with the
-	 * servo (dropped via --no-servo-csr); the parser CSRs are always there. */
+	 * servo (dropped via --no-servo-csr); the parser CSRs belong to the
+	 * hardware-PTP group (dropped via --no-hw-ptp-csr). */
 #ifdef CSR_AES67_CSR_SERVO_KP_GAIN_ADDR
 	ret |= spibone_write_locked(CSR_AES67_CSR_SERVO_KP_GAIN_ADDR, (uint8_t)t->kp_gain);
 	ret |= spibone_write_locked(CSR_AES67_CSR_SERVO_KI_GAIN_ADDR, (uint8_t)t->ki_gain);
@@ -467,19 +530,22 @@ int fpga_hal_write_ptp_tuning(const struct fpga_hal_ptp_tuning *t)
 				    t->lock_count_threshold);
 #endif
 
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t mf = (t->min_filter_enable ? 1u : 0u) |
 		      ((uint32_t)t->min_filter_active_depth << 8);
 
 	ret |= spibone_write_locked(CSR_AES67_CSR_PARSER_MIN_FILTER_ADDR, mf);
 	ret |= spibone_write_locked(CSR_AES67_CSR_PARSER_DELAY_ASYMMETRY_NS_ADDR,
 				    (uint32_t)t->delay_asymmetry_ns);
+#endif
 	spibone_bus_unlock();
 
 	return ret < 0 ? -EIO : 0;
 }
 
-/* Locked read helper for the bulk getters: on error, report 0. */
-static uint32_t rd0(uint32_t addr)
+/* Locked read helper for the bulk getters: on error, report 0. Unused when
+ * the map has none of the optional register groups. */
+static __maybe_unused uint32_t rd0(uint32_t addr)
 {
 	uint32_t val;
 
@@ -510,11 +576,13 @@ void fpga_hal_read_ptp_tuning(struct fpga_hal_ptp_tuning *t)
 	t->lock_count_threshold = (uint8_t)rd0(CSR_AES67_CSR_SERVO_LOCK_COUNT_THRESHOLD_ADDR);
 #endif
 
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t mf = rd0(CSR_AES67_CSR_PARSER_MIN_FILTER_ADDR);
 
 	t->min_filter_enable       = (mf & 0x1) != 0;
 	t->min_filter_active_depth = (uint8_t)((mf >> 8) & 0xFF);
 	t->delay_asymmetry_ns      = (int32_t)rd0(CSR_AES67_CSR_PARSER_DELAY_ASYMMETRY_NS_ADDR);
+#endif
 	spibone_bus_unlock();
 }
 
@@ -643,24 +711,30 @@ int fpga_hal_spibone_probe(void)
 
 #ifdef CSR_CTRL_SCRATCH_ADDR
 	/* Known-constant test, no write needed: the LiteX control block's
-	 * scratch register powers up as 0x12345678. */
+	 * scratch register powers up as 0x12345678. Informational only: the
+	 * bridge can be generated without the SoC controller
+	 * (--no-ctrl-csr; all other addresses stay), and a firmware built
+	 * against headers that still list it must keep working there. The
+	 * AES67 scratch round-trip below is the verdict. */
 	ret = spibone_read(CSR_CTRL_SCRATCH_ADDR, &v);
-	if (ret < 0) {
-		LOG_ERR("spibone probe: ctrl_scratch read failed (err %d) - "
-			"bus not responding", ret);
-		ok = false;
-	} else if (v != 0x12345678u) {
-		LOG_ERR("spibone probe: ctrl_scratch = 0x%08X, expected "
-			"0x12345678 - bus/address-decode fault", v);
-		ok = false;
-	} else {
+	if (ret == 0 && v == 0x12345678u) {
 		LOG_INF("spibone probe: ctrl_scratch = 0x12345678 (OK)");
+	} else if (ret == 0) {
+		LOG_INF("spibone probe: ctrl_scratch = 0x%08X - bridge without "
+			"SoC controller (or a bus fault, see below)", v);
+	} else {
+		LOG_WRN("spibone probe: ctrl_scratch read failed (err %d)", ret);
 	}
 #endif
 
 	/* Round-trip patterns through the AES67 scratch register: this also
 	 * exercises the data lines in both directions and catches stuck or
-	 * swapped bits that a single constant read could miss. */
+	 * swapped bits that a single constant read could miss. It doubles as
+	 * the CSR-map check (as in the Linux driver's probe): the addresses
+	 * in the generated headers shift whenever CSR groups are added or
+	 * dropped (--no-servo-csr, --no-metering-csr, --no-hw-ptp-csr), and
+	 * with stale headers this address lands on a read-only register or a
+	 * hole. */
 	for (size_t i = 0; i < ARRAY_SIZE(patterns) && ok; i++) {
 		ret = spibone_write(CSR_AES67_CSR_SCRATCH_ADDR, patterns[i]);
 		if (ret == 0) {
@@ -683,7 +757,10 @@ int fpga_hal_spibone_probe(void)
 		LOG_ERR("spibone probe: FAILED - the FPGA is configured but not "
 			"answering on the Wishbone bus. Check the SPI2 wiring "
 			"(SCK/MOSI/MISO/CS), the bus frequency, and that the "
-			"gateware's spibone clock is running.");
+			"gateware's spibone clock is running. If the bus itself "
+			"is fine, the firmware's CSR map does not match the "
+			"bitstream: regenerate litex_soc/build/aes67_bridge "
+			"with the gateware's generate.py flags and rebuild.");
 	}
 
 	return ok ? 0 : -EIO;

@@ -76,10 +76,13 @@ static int32_t applied_ppb;
  * nco_ppb_adj CSRs, which the gateware adds to the NCO base increment
  * as-is (valid = 1 bypasses its own multiply and 8-sample average).
  *
- * Conversion: mirrors wallclock_nco.vhd's NCO_PPB_SCALE for the platform
- * constants fs = 48 kHz, sys_clk = 125 MHz —
- *   round(48000*512 / 125e6 * 2^32 / 1e9 * 65536) = 55340
- * increment units per ppb. The Q16 smoothing accumulator feeds the
+ * Conversion: mirrors wallclock_nco.vhd's NCO_PPB_SCALE —
+ *   round(fs*512 / sys_clk * 2^32 / 1e9 * 65536)
+ * increment units per ppb: 55340 for fs = 48 kHz and a 125 MHz wallclock
+ * sys_clk (SYS_CLK_NS_PER_TICK = 8). The gateware no longer fixes sys_clk
+ * (e.g. 100 MHz integration builds: 69175), and it is not in system_cfg,
+ * so the value is CONFIG_AES67_NCO_UNITS_PER_PPB (the kernel driver's
+ * nco_units_per_ppb parameter); 0 turns the loop off. The Q16 smoothing accumulator feeds the
  * multiply before the >>16, so sub-ppb resolution survives into the
  * register (1 unit = 1/55340 ppb ≈ 18 nppb).
  *
@@ -93,7 +96,7 @@ static int32_t applied_ppb;
  * phase pull. Written only when the value changes; the EWMA settles
  * exactly, so a locked clock costs no extra bus traffic. */
 #define NCO_SMOOTH_SHIFT   7
-#define NCO_UNITS_PER_PPB  55340LL
+#define NCO_UNITS_PER_PPB  ((int64_t)CONFIG_AES67_NCO_UNITS_PER_PPB)
 
 /* Snap threshold for the rate EWMA: on larger steps the accumulator
  * jumps instead of slewing. */
@@ -145,6 +148,10 @@ static void nco_recompute(void)
 	/* acc: ±524287 ppb << 16 ≈ ±2^35; × 55340 ≈ ±2^51 — fits int64,
 	 * and the >>16 result (±2^35) fits the 48-bit register. */
 	int64_t units = (nco_acc_q16 * NCO_UNITS_PER_PPB) >> 16;
+
+	if (NCO_UNITS_PER_PPB == 0) {
+		return; /* media-clock rate loop disabled */
+	}
 
 	if ((units != nco_written_units || !nco_written_once) && !hold_nco_adj) {
 		nco_write_adj(units);
@@ -328,7 +335,12 @@ static int ptp_aes67_rate_adjust(const struct device *dev, double ratio)
  * place the timestamp within the live seconds' 16 s block. */
 void aes67_ptp_reconstruct(uint8_t cap_sec, uint32_t cap_nsec, struct net_ptp_time *out)
 {
-	uint64_t wc_sec = aes67_wc_read_seconds();
+	aes67_ptp_expand(aes67_wc_read_seconds(), cap_sec, cap_nsec, out);
+}
+
+void aes67_ptp_expand(uint64_t wc_sec, uint8_t cap_sec, uint32_t cap_nsec,
+		      struct net_ptp_time *out)
+{
 	uint64_t full_sec;
 
 	cap_sec &= 0xF;

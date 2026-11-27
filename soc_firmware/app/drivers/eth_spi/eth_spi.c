@@ -11,17 +11,30 @@
  *   ETH_BUF_RX_MEM / ETH_BUF_TX_MEM   packet buffers; 4 bytes per 32-bit
  *                                     word on packed gateware, 1 byte on
  *                                     legacy builds (eth_litex_buf_packed())
- *   eth_buf_rx_ready / rx_len / rx_ack  RX handshake
- *   eth_buf_tx_len + ctrl.eth_tx_request  TX handshake
- *   eth_buf_ev_*                      RX-ready event → FPGA `mcu_irq_o` pin
+ *   eth_buf_rx_head / rx_pop / tx_send  frame handshake, one bus access
+ *                                     per step (gateware with eth_buf caps
+ *                                     bit 0, eth_litex_buf_fast())
+ *   eth_buf_rx_ready / rx_len / rx_ack  legacy RX handshake
+ *   eth_buf_tx_len + ctrl.eth_tx_request  legacy TX handshake
+ *   eth_buf_ev_*                      RX event → FPGA `mcu_irq_o` pin
  *
  * Frames stream in one spibone burst per direction instead of a Wishbone
- * round-trip per byte.
+ * round-trip per byte. Every register access is a full SPI transaction, so
+ * the single-access handshake is used whenever the bitstream has it: an RX
+ * frame then costs head + burst + pop (legacy: event clear, ready, len,
+ * burst, ack high, ack low), a TX frame burst + send (legacy: burst, len,
+ * ctrl read, request high, request low).
  *
  * An external GPIO line (`int-gpios` on the chosen `zephyr,fpga-spi` node) is
- * driven by the FPGA's `mcu_irq_o` output (= eth_buf RX-ready event). A GPIO
- * edge wakes the RX thread, which drains the frame and acks it. Without the
- * line, a poll thread watches the rx_ready register instead.
+ * driven by the FPGA's `mcu_irq_o` output (= the enabled eth_buf RX event).
+ * A GPIO edge wakes the RX thread, which drains the ring until it is empty.
+ * Without the line, a poll thread watches the rx_ready register instead.
+ *
+ * Which handshake and which event apply is a property of the loaded
+ * bitstream, known once main() has read system_cfg (fpga_hal_syscfg_load());
+ * the RX thread (re)arms the event whenever that cache was (re)loaded — on an
+ * external MCU the FPGA is typically not even configured yet when this
+ * driver initialises.
  */
 
 #include <zephyr/kernel.h>
@@ -86,6 +99,9 @@ struct eth_spi_data {
 
 	bool link_up;
 	bool tx_started;   /* first eth_tx_request pulsed (tx_done valid) */
+	/* fpga_hal_syscfg_generation() the eth_buf event was last armed for
+	 * (0 = never: no bitstream known yet). RX thread only. */
+	uint32_t armed_gen;
 
 	/* RX holds the raw buffer contents: frame + 4-byte FCS (+ the 5-byte
 	 * hardware-timestamp trailer in PTP_IN_SOFTWARE gateware). */
@@ -95,6 +111,36 @@ struct eth_spi_data {
 	K_KERNEL_STACK_MEMBER(rx_stack, CONFIG_ETH_SPI_RX_STACK_SIZE);
 	K_KERNEL_STACK_MEMBER(tx_stack, CONFIG_ETH_SPI_RX_STACK_SIZE);
 };
+
+#ifdef CONFIG_ETH_SPI_STATS
+#include <zephyr/sys/crc.h>
+#include <zephyr/sys/byteorder.h>
+#include <zephyr/shell/shell.h>
+
+static struct {
+	uint32_t rx_frames;      /* delivered to the stack */
+	uint32_t rx_fcs_checked;
+	uint32_t rx_fcs_bad;
+	uint32_t rx_len_bad;
+	uint32_t rx_bus_err;
+	uint32_t rx_alloc_fail;
+	uint32_t rx_ptp_ts;      /* frames that got a timestamp */
+	uint32_t rx_ovf_seen;    /* pops that found eth_rx_overflow set */
+	uint32_t tx_frames;
+	uint32_t tx_err;
+	uint32_t tx_done_timeout;
+	uint32_t tx_ts_ok;
+	uint32_t tx_ts_stale;
+	/* last FCS failure, for a look at what went wrong */
+	uint16_t bad_len;
+	uint32_t bad_fcs_calc, bad_fcs_read;
+	uint8_t  bad_head[24];
+} eth_spi_stats;
+#define STAT_INC(f) (eth_spi_stats.f++)
+
+#else
+#define STAT_INC(f)
+#endif
 
 K_MSGQ_DEFINE(eth_spi_tx_queue, sizeof(struct net_pkt *),
 	      CONFIG_ETH_SPI_TX_QUEUE_DEPTH, 4);
@@ -109,11 +155,52 @@ static const struct eth_spi_config eth_spi_cfg_0 = {
 
 /* ---- IRQ source ----
  *
- * mcu_irq_o follows the eth_buf EventManager (rx_ready). We use an edge
- * trigger: the RX thread clears the pending event after draining, which
- * de-asserts the line; a queued second frame re-raises it (fresh edge).
- * The level is re-checked after each frame to close the no-edge gap.
+ * mcu_irq_o follows the enabled eth_buf event. The GPIO is edge triggered in
+ * both modes and the RX thread always drains until the FPGA reports the ring
+ * empty, so no edge can be lost:
+ *
+ *   rx_level (single-access gateware): the line IS "a frame is published".
+ *     The drain ends on an rx_head read without the valid bit, i.e. with the
+ *     line low; the next frame is a fresh rising edge. Nothing to clear.
+ *   rx_ready (legacy): edge-latched pending bit. The RX thread clears it
+ *     before looking at the buffer, which de-asserts the line; a frame
+ *     queued afterwards re-raises it.
  */
+
+/* Enable the RX event matching the loaded bitstream. Runs in the RX thread
+ * whenever the syscfg cache was (re)loaded: at boot once main() knows the
+ * gateware (the enable written by eth_spi_init() reaches the FPGA only if
+ * it was already configured then), and after every bitstream reload, which
+ * resets the event enable to 0. */
+static void eth_spi_arm_events(struct eth_spi_data *data)
+{
+	uint32_t gen = fpga_hal_syscfg_generation();
+	int ret = 0;
+
+	if (gen == data->armed_gen) {
+		return;
+	}
+
+	spibone_bus_lock();
+	if (!eth_litex_buf_fast()) {
+		ret = spibone_write_locked(CSR_ETH_BUF_EV_PENDING_ADDR,
+					   ETH_BUF_EV_RX_READY);
+	}
+	if (ret == 0) {
+		ret = spibone_write_locked(CSR_ETH_BUF_EV_ENABLE_ADDR,
+					   eth_litex_rx_event());
+	}
+	spibone_bus_unlock();
+
+	if (ret < 0) {
+		LOG_WRN("eth_buf event enable failed (err %d) - retrying", ret);
+		return;
+	}
+	data->armed_gen = gen;
+	LOG_INF("eth_buf frame handshake: %s",
+		eth_litex_buf_fast() ? "single access (rx_head/rx_pop/tx_send, level event)"
+				     : "legacy (rx_ready/rx_len/rx_ack, edge event)");
+}
 
 #if ETH_SPI_HAS_IRQ_GPIO
 static void eth_spi_irq_handler(const struct device *port,
@@ -135,6 +222,7 @@ static void eth_spi_irq_handler(const struct device *port,
  * dropped) — the caller keeps draining until this returns false. */
 static bool eth_spi_rx_one(struct eth_spi_data *data)
 {
+	const bool fast = eth_litex_buf_fast();
 	uint32_t ready, raw_len = 0;
 	int len = 0;
 	int ret;
@@ -148,21 +236,34 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 
 	spibone_bus_lock();
 
-	/* Clear the RX-ready event BEFORE looking at the buffer: any frame the
-	 * FPGA queues after this write re-raises the event (fresh IRQ edge).
-	 * Clearing it after the read would eat the notification for a frame
-	 * that arrived during the (slow, SPI-paced) read — that frame then sat
-	 * until the next unrelated packet or the poll timeout, which showed up
-	 * as 100s-of-ms ping spikes under sustained PTP multicast load. */
-	(void)spibone_write_locked(CSR_ETH_BUF_EV_PENDING_ADDR, ETH_BUF_EV_RX_READY);
+	if (fast) {
+		/* One read: is a frame published, and how long is it. The
+		 * level event needs no clear. */
+		ret = spibone_read_locked(CSR_ETH_BUF_RX_HEAD_ADDR, &raw_len);
+		if (ret < 0 || !(raw_len & ETH_BUF_RX_HEAD_VALID)) {
+			spibone_bus_unlock();
+			return false;
+		}
+		raw_len &= ETH_BUF_RX_HEAD_LEN;
+	} else {
+		/* Clear the RX-ready event BEFORE looking at the buffer: any
+		 * frame the FPGA queues after this write re-raises the event
+		 * (fresh IRQ edge). Clearing it after the read would eat the
+		 * notification for a frame that arrived during the (slow,
+		 * SPI-paced) read — that frame then sat until the next
+		 * unrelated packet or the poll timeout, which showed up as
+		 * 100s-of-ms ping spikes under sustained PTP multicast load. */
+		(void)spibone_write_locked(CSR_ETH_BUF_EV_PENDING_ADDR,
+					   ETH_BUF_EV_RX_READY);
 
-	ret = spibone_read_locked(CSR_ETH_BUF_RX_READY_ADDR, &ready);
-	if (ret < 0 || !(ready & 0x01)) {
-		spibone_bus_unlock();
-		return false;
+		ret = spibone_read_locked(CSR_ETH_BUF_RX_READY_ADDR, &ready);
+		if (ret < 0 || !(ready & 0x01)) {
+			spibone_bus_unlock();
+			return false;
+		}
+
+		ret = spibone_read_locked(CSR_ETH_BUF_RX_LEN_ADDR, &raw_len);
 	}
-
-	ret = spibone_read_locked(CSR_ETH_BUF_RX_LEN_ADDR, &raw_len);
 	if (ret == 0) {
 		/* The MAC stores the frame including its 4-byte FCS (followed by
 		 * the 5-byte timestamp trailer in PTP_IN_SOFTWARE gateware);
@@ -170,6 +271,7 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 		len = (int)(raw_len & 0xFFFF) - 4 - trailer;
 		if (len < 14 || len > ETH_LITEX_MAX_PKT_SIZE) {
 			LOG_WRN("RX invalid len %d (raw %u) - dropping", len, raw_len);
+			STAT_INC(rx_len_bad);
 			len = 0;
 		} else {
 			/* With a trailer read through the FCS to reach it;
@@ -187,14 +289,35 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 			}
 			if (ret < 0) {
 				LOG_WRN("RX burst read failed: %d (len=%d)", ret, len);
+				STAT_INC(rx_bus_err);
 				len = 0;
 			}
 		}
 	}
 
-	/* Release the buffer for the next frame regardless. */
-	(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 1);
-	(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 0);
+#ifdef CONFIG_ETH_SPI_STATS
+	/* The bridge raises eth_rx_overflow when it drops a frame (no room in
+	 * the RX ring, or the frame did not land in it completely) and clears
+	 * it on the next pop: sampled before every pop, each drop episode
+	 * since the previous frame is counted once. One extra status read
+	 * per frame - statistics builds only. */
+	{
+		uint32_t st;
+
+		if (spibone_read_locked(CSR_AES67_CSR_STATUS_ADDR, &st) == 0 &&
+		    (st & AES67_STATUS_ETH_RX_OVF) != 0) {
+			STAT_INC(rx_ovf_seen);
+		}
+	}
+#endif
+
+	/* Release the head frame regardless. */
+	if (fast) {
+		(void)spibone_write_locked(CSR_ETH_BUF_RX_POP_ADDR, 1);
+	} else {
+		(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 1);
+		(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 0);
+	}
 
 	spibone_bus_unlock();
 
@@ -202,11 +325,34 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 		return true; /* frame consumed (dropped) — keep draining */
 	}
 
+#ifdef CONFIG_ETH_SPI_STATS
+	/* The FCS is in the buffer whenever the read ran through to the
+	 * trailer: check it (little-endian CRC-32 of the frame, as on the
+	 * wire). Counted only - the frame is still delivered, so the
+	 * behaviour does not depend on this option. */
+	if (trailer != 0) {
+		uint32_t calc = crc32_ieee(data->rx_buf, (size_t)len);
+		uint32_t rd = sys_get_le32(&data->rx_buf[len]);
+
+		STAT_INC(rx_fcs_checked);
+		if (calc != rd) {
+			STAT_INC(rx_fcs_bad);
+			eth_spi_stats.bad_len = (uint16_t)len;
+			eth_spi_stats.bad_fcs_calc = calc;
+			eth_spi_stats.bad_fcs_read = rd;
+			memcpy(eth_spi_stats.bad_head, data->rx_buf,
+			       sizeof(eth_spi_stats.bad_head));
+		}
+	}
+#endif
+
 #ifdef CONFIG_AES67_PTP_SOFTWARE
 	/* Trailer: [seconds(1)][nanoseconds(4, little-endian)] after the FCS.
 	 * Reconstructed outside the bus lock — it reads the live wallclock
-	 * seconds over the same bus. */
-	if (trailer != 0) {
+	 * seconds over the same bus (two more SPI transactions), so only for
+	 * the frames a PTP stack wants a timestamp for: PTP event messages.
+	 * Every other frame of a software-PTP bitstream skips it. */
+	if (trailer != 0 && eth_litex_is_ptp_event(data->rx_buf, (size_t)len)) {
 		const uint8_t *tr = &data->rx_buf[len + 4];
 		uint32_t ts_nsec = (uint32_t)tr[1] |
 				   ((uint32_t)tr[2] << 8) |
@@ -223,6 +369,7 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 		} else {
 			aes67_ptp_reconstruct(tr[0], ts_nsec, &rx_ts);
 			rx_have_ts = true;
+			STAT_INC(rx_ptp_ts);
 		}
 	}
 #endif
@@ -231,6 +378,7 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 		data->iface, len, AF_UNSPEC, 0, K_NO_WAIT);
 	if (!pkt) {
 		LOG_ERR("RX net_pkt alloc failed (len=%d)", len);
+		STAT_INC(rx_alloc_fail);
 		return true;
 	}
 	if (net_pkt_write(pkt, data->rx_buf, len) < 0) {
@@ -249,6 +397,7 @@ static bool eth_spi_rx_one(struct eth_spi_data *data)
 		LOG_ERR("RX deliver err %d (len=%d)", rc, len);
 		net_pkt_unref(pkt);
 	} else {
+		STAT_INC(rx_frames);
 		LOG_DBG("RX %d bytes -> stack", len);
 	}
 	return true;
@@ -275,6 +424,9 @@ static void eth_spi_rx_thread(void *p1, void *p2, void *p3)
 		 * rx_ready probe, so a timeout wake costs one short read). */
 		k_sem_take(&data->rx_sem, K_MSEC(CONFIG_ETH_SPI_POLL_INTERVAL_MS));
 
+		/* The eth_buf event enable follows the loaded bitstream. */
+		eth_spi_arm_events(data);
+
 		/* No carrier: nothing new can arrive, and the ring may be
 		 * frozen mid-frame — see the stall handling below. Leave it
 		 * alone until the link is back. */
@@ -294,12 +446,15 @@ static void eth_spi_rx_thread(void *p1, void *p2, void *p3)
 
 			/* RX_DRAIN_BURST frames back to back and the ring still
 			 * claims more. Either the line really is saturated, or
-			 * the ring has stopped advancing: buf_rx_valid and the
-			 * ack handshake both live in the mac_rx_clock domain
-			 * (litex_eth_buffer_bridge.vhd), so if the PHY's receive
-			 * clock dies with a frame queued — cable pulled — the
-			 * ready flag sticks at 1 and every read hands back the
-			 * same stale frame, forever.
+			 * the ring has stopped advancing. On gateware before the
+			 * RX ring rework buf_rx_valid and the ack handshake both
+			 * lived in the mac_rx_clock domain, so if the PHY's
+			 * receive clock died with a frame queued — cable pulled —
+			 * the ready flag stuck at 1 and every read handed back
+			 * the same stale frame, forever. (Since the rework the
+			 * ring's reader runs on the SoC clock and pops without
+			 * the receive clock; the check stays for old bitstreams
+			 * and costs nothing.)
 			 *
 			 * Read the link right here rather than trusting
 			 * data->link_up: a spinning RX thread owns the SPI bus
@@ -345,6 +500,7 @@ static void eth_spi_wait_tx_done_locked(struct eth_spi_data *data)
 			return;
 		}
 	}
+	STAT_INC(tx_done_timeout);
 	LOG_WRN("TX done timeout");
 }
 
@@ -389,23 +545,31 @@ static int eth_spi_tx_frame(struct eth_spi_data *data, struct net_pkt *pkt,
 		ret = spibone_write_burst_locked(ETH_BUF_TX_MEM,
 						 data->tx_buf, len);
 	}
-	if (ret == 0) {
+	if (ret == 0 && eth_litex_buf_fast()) {
+		/* Length + transmit request in one write; the gateware holds
+		 * the request for the mac_tx synchroniser itself. */
+		ret = spibone_write_locked(CSR_ETH_BUF_TX_SEND_ADDR, len);
+		if (ret == 0) {
+			data->tx_started = true;
+		}
+	} else if (ret == 0) {
 		ret = spibone_write_locked(CSR_ETH_BUF_TX_LEN_ADDR, len);
-	}
 
-	/* Pulse eth_tx_request. Each SPI transaction takes ≥100 µs, so the
-	 * FPGA's mac_tx_clock CDC capture window is trivially satisfied. */
-	if (ret == 0) {
-		ret = spibone_read_locked(CSR_AES67_CSR_CTRL_ADDR, &ctrl);
-	}
-	if (ret == 0) {
-		ret = spibone_write_locked(CSR_AES67_CSR_CTRL_ADDR,
-					   ctrl | AES67_CTRL_ETH_TX_REQUEST);
-	}
-	if (ret == 0) {
-		ret = spibone_write_locked(CSR_AES67_CSR_CTRL_ADDR,
-					   ctrl & ~AES67_CTRL_ETH_TX_REQUEST);
-		data->tx_started = true;
+		/* Pulse eth_tx_request. Each SPI transaction takes ≥100 µs, so
+		 * the FPGA's mac_tx_clock CDC capture window is trivially
+		 * satisfied. */
+		if (ret == 0) {
+			ret = spibone_read_locked(CSR_AES67_CSR_CTRL_ADDR, &ctrl);
+		}
+		if (ret == 0) {
+			ret = spibone_write_locked(CSR_AES67_CSR_CTRL_ADDR,
+						   ctrl | AES67_CTRL_ETH_TX_REQUEST);
+		}
+		if (ret == 0) {
+			ret = spibone_write_locked(CSR_AES67_CSR_CTRL_ADDR,
+						   ctrl & ~AES67_CTRL_ETH_TX_REQUEST);
+			data->tx_started = true;
+		}
 	}
 
 #ifdef CONFIG_AES67_PTP_SOFTWARE
@@ -430,6 +594,7 @@ static int eth_spi_tx_frame(struct eth_spi_data *data, struct net_pkt *pkt,
 		struct net_ptp_time tx_ts;
 		uint32_t status = 0;
 		uint32_t sec = 0, nsec = 0;
+		uint64_t wc_sec = 0;
 		bool fresh = false;
 		int i;
 
@@ -444,10 +609,27 @@ static int eth_spi_tx_frame(struct eth_spi_data *data, struct net_pkt *pkt,
 			if (!(status & AES67_STATUS_ETH_TX_DONE)) {
 				continue;
 			}
-			(void)spibone_read_locked(
-				CSR_AES67_CSR_TX_TIMESTAMP_SEC_IN_ADDR, &sec);
-			(void)spibone_read_locked(
-				CSR_AES67_CSR_TX_TIMESTAMP_NSEC_IN_ADDR, &nsec);
+			if (AES67_TX_TS_BLOCK) {
+				/* Live wallclock seconds + the latch in one
+				 * burst (as the kernel driver): the seconds
+				 * the reconstruction needs come along for
+				 * free instead of two more transactions. */
+				uint32_t w[5];
+
+				if (spibone_read_words_locked(
+					    CSR_AES67_CSR_WALLCLOCK_SECONDS_IN_LO_ADDR,
+					    w, ARRAY_SIZE(w)) < 0) {
+					continue;
+				}
+				wc_sec = ((uint64_t)(w[1] & 0xFFFF) << 32) | w[0];
+				sec = w[3];
+				nsec = w[4];
+			} else {
+				(void)spibone_read_locked(
+					CSR_AES67_CSR_TX_TIMESTAMP_SEC_IN_ADDR, &sec);
+				(void)spibone_read_locked(
+					CSR_AES67_CSR_TX_TIMESTAMP_NSEC_IN_ADDR, &nsec);
+			}
 			if (sec != pre_sec || nsec != pre_nsec) {
 				fresh = true;
 				break;
@@ -464,9 +646,16 @@ static int eth_spi_tx_frame(struct eth_spi_data *data, struct net_pkt *pkt,
 				i, pre_sec & 0xF, pre_nsec & 0x3FFFFFFF);
 			tx_ts.second = 0;
 			tx_ts.nanosecond = 0;
+			STAT_INC(tx_ts_stale);
 		} else {
-			aes67_ptp_reconstruct((uint8_t)(sec & 0xF),
-					      nsec & 0x3FFFFFFF, &tx_ts);
+			STAT_INC(tx_ts_ok);
+			if (AES67_TX_TS_BLOCK) {
+				aes67_ptp_expand(wc_sec, (uint8_t)(sec & 0xF),
+						 nsec & 0x3FFFFFFF, &tx_ts);
+			} else {
+				aes67_ptp_reconstruct((uint8_t)(sec & 0xF),
+						      nsec & 0x3FFFFFFF, &tx_ts);
+			}
 			/* Temporary SW-PTP bring-up diagnostics. */
 			LOG_DBG("TXTS report %llu.%09u (raw sec=%u nsec=%u, pre=%u/%u, polls=%d)",
 				tx_ts.second, tx_ts.nanosecond, sec & 0xF,
@@ -510,8 +699,10 @@ static void eth_spi_tx_thread(void *p1, void *p2, void *p3)
 		int ret = eth_spi_tx_frame(data, pkt, len);
 
 		if (ret < 0) {
+			STAT_INC(tx_err);
 			LOG_ERR("TX failed: %d (len=%zu)", ret, len);
 		} else {
+			STAT_INC(tx_frames);
 			LOG_DBG("TX %zu bytes", len);
 		}
 		net_pkt_unref(pkt);
@@ -679,7 +870,10 @@ static int eth_spi_init(const struct device *dev)
 	}
 
 	/* Release a possibly stale RX buffer, clear the pending event, then
-	 * enable the RX-ready event so mcu_irq_o follows it. */
+	 * enable the RX-ready event so mcu_irq_o follows it. This only reaches
+	 * an FPGA that is already configured (warm start, self-configuring
+	 * board); the RX thread arms the event matching the bitstream once
+	 * main() has loaded system_cfg (eth_spi_arm_events()). */
 	spibone_bus_lock();
 	(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 1);
 	(void)spibone_write_locked(CSR_ETH_BUF_RX_ACK_ADDR, 0);
@@ -696,9 +890,9 @@ static int eth_spi_init(const struct device *dev)
 	gpio_init_callback(&data->irq_cb, eth_spi_irq_handler,
 			   BIT(cfg->irq_gpio.pin));
 	gpio_add_callback(cfg->irq_gpio.port, &data->irq_cb);
-	/* Edge-triggered, single-shot per FPGA assertion. The RX thread
-	 * re-checks the pin level after each frame to catch frames that
-	 * arrived while the line stayed asserted (no fresh edge). */
+	/* Edge-triggered; the RX thread drains until the FPGA reports the
+	 * ring empty, which covers frames that arrived while the line stayed
+	 * asserted (no fresh edge) — see "IRQ source" above. */
 	gpio_pin_interrupt_configure_dt(&cfg->irq_gpio,
 					(cfg->irq_gpio.dt_flags & GPIO_ACTIVE_LOW)
 						? GPIO_INT_EDGE_FALLING
@@ -757,3 +951,37 @@ const struct device *eth_spi_get_dev(void)
 {
 	return DEVICE_GET(eth_spi0);
 }
+
+#ifdef CONFIG_ETH_SPI_STATS
+static int cmd_ethspi(const struct shell *sh, size_t argc, char **argv)
+{
+	if (argc > 1 && strcmp(argv[1], "clear") == 0) {
+		memset(&eth_spi_stats, 0, sizeof(eth_spi_stats));
+		return 0;
+	}
+	shell_print(sh, "handshake: %s",
+		    eth_litex_buf_fast() ? "single access" : "legacy");
+	shell_print(sh, "rx: frames %u  fcs checked %u bad %u  len bad %u  "
+		    "bus err %u  alloc fail %u  ptp ts %u  ring drops seen %u",
+		    eth_spi_stats.rx_frames, eth_spi_stats.rx_fcs_checked,
+		    eth_spi_stats.rx_fcs_bad, eth_spi_stats.rx_len_bad,
+		    eth_spi_stats.rx_bus_err, eth_spi_stats.rx_alloc_fail,
+		    eth_spi_stats.rx_ptp_ts, eth_spi_stats.rx_ovf_seen);
+	shell_print(sh, "tx: frames %u  err %u  done timeout %u  ts ok %u "
+		    "stale %u", eth_spi_stats.tx_frames, eth_spi_stats.tx_err,
+		    eth_spi_stats.tx_done_timeout, eth_spi_stats.tx_ts_ok,
+		    eth_spi_stats.tx_ts_stale);
+	if (eth_spi_stats.rx_fcs_bad != 0) {
+		shell_print(sh, "last bad FCS: len %u calc %08x read %08x",
+			    eth_spi_stats.bad_len, eth_spi_stats.bad_fcs_calc,
+			    eth_spi_stats.bad_fcs_read);
+		shell_hexdump(sh, eth_spi_stats.bad_head,
+			      sizeof(eth_spi_stats.bad_head));
+	}
+	return 0;
+}
+
+SHELL_CMD_ARG_REGISTER(ethspi, NULL,
+		       "eth_spi RX/TX statistics. Usage: ethspi [clear]",
+		       cmd_ethspi, 1, 1);
+#endif /* CONFIG_ETH_SPI_STATS */

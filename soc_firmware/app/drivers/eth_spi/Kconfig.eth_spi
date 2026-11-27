@@ -36,6 +36,18 @@ config ETH_SPI_POLL_INTERVAL_MS
 	  the semaphore it waits on. Lower for tighter latency at the
 	  cost of SPI bus occupancy.
 
+config ETH_SPI_STATS
+	bool "RX/TX statistics with FCS verification (shell: ethspi)"
+	depends on SHELL
+	help
+	  Count frames per outcome and verify the Ethernet FCS of every RX
+	  frame whose FCS was read (software-PTP gateware: the read runs
+	  through the FCS to reach the timestamp trailer). A mismatch means
+	  the frame was corrupted between the MAC and this driver - RX ring,
+	  Wishbone read port or the SPI link - which the IP stack would
+	  only show as an anonymous drop. Costs a CRC-32 over every RX
+	  frame; bring-up aid, off by default.
+
 config ETH_SPI_INIT_PRIORITY
 	int "Driver init priority"
 	default 81

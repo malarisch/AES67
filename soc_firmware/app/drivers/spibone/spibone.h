@@ -74,6 +74,15 @@ struct spibone_stats {
 void spibone_stats_get(struct spibone_stats *out);
 
 /**
+ * @brief Change the SPI clock at runtime (bring-up: finding the highest
+ * clock the link carries, `fpga spi`). Not persistent — the devicetree
+ * `spi-max-frequency` applies again after a reboot. The controller rounds
+ * to the nearest divider it can produce.
+ */
+int spibone_set_frequency(uint32_t hz);
+uint32_t spibone_get_frequency(void);
+
+/**
  * @brief Take / release the bus lock.
  *
  * The single-transaction helpers below lock internally; use these only to
@@ -106,6 +115,14 @@ int spibone_write_burst_locked(uint32_t addr, const uint8_t *bytes, size_t n);
  * address @p addr, returning the low byte of each into @p bytes.
  */
 int spibone_read_burst_locked(uint32_t addr, uint8_t *bytes, size_t n);
+
+/**
+ * @brief Word burst read: fetch @p n consecutive 32-bit registers starting
+ * at byte address @p addr in one bus transaction (single reads without
+ * CONFIG_SPIBONE_BURST). For register blocks that have to be read together
+ * — e.g. the live wallclock next to the TX timestamp latch.
+ */
+int spibone_read_words_locked(uint32_t addr, uint32_t *words, size_t n);
 
 int spibone_write_burst(uint32_t addr, const uint8_t *bytes, size_t n);
 int spibone_read_burst(uint32_t addr, uint8_t *bytes, size_t n);

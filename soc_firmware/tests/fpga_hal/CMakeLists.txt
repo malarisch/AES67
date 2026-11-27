@@ -19,6 +19,7 @@ target_sources(app PRIVATE
   src/test_fpga_hal_mock.c
   src/test_fpga_syscfg.c
   src/test_fpga_regs.c
+  src/test_eth_classify.c
 
   ${APP_DIR}/src/fpga_regs.c
 )

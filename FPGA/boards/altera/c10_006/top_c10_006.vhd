@@ -78,6 +78,8 @@ aura_data <= tdm_outs(0);
   port map (
     rst_n_i => '1',
     clock_i => sys_clk_i,
+	 ext_mcu_clk_i => '0',
+	 ext_locked_i => '0',
     phy_refclk_i => phy_refclk_i,
     --phy_mii_enet_rx_clk => rxclk_i,
     phy_mii_enet_rx_dv => phy_rxdv,

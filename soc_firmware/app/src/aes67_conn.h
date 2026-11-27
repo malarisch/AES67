@@ -38,10 +38,26 @@ extern "C" {
 #define AES67_DEFAULT_SAMPLES_PER_PKT  48
 #define AES67_DEFAULT_PAYLOAD_TYPE 97
 
-/* ---- Stream table dimensions (matching tx_router / rx_ringbuffer) ---- */
-
+/* ---- Stream table dimensions ----
+ *
+ * Size of the firmware's stream tables (and of everything dimensioned by
+ * them: persistence, web API, NMOS, AES70). The gateware's config RAMs hold
+ * up to 32 slots per direction (FPGA_HAL_STREAM_SLOTS); how many a
+ * bitstream implements is its system_cfg, which the HAL checks on every
+ * write. Slots beyond that stay unusable, slots beyond these tables are
+ * not reachable from this firmware. Default 8; CONFIG_AES67_MAX_*_STREAMS
+ * raises it for large builds (the fallback covers test builds that do not
+ * source the app Kconfig). */
+#ifdef CONFIG_AES67_MAX_TX_STREAMS
+#define AES67_MAX_TX_STREAMS     CONFIG_AES67_MAX_TX_STREAMS
+#else
 #define AES67_MAX_TX_STREAMS     8
+#endif
+#ifdef CONFIG_AES67_MAX_RX_STREAMS
+#define AES67_MAX_RX_STREAMS     CONFIG_AES67_MAX_RX_STREAMS
+#else
 #define AES67_MAX_RX_STREAMS     8
+#endif
 #define AES67_MAX_CH_PER_STREAM  8
 #define AES67_STREAM_NAME_MAX    32
 

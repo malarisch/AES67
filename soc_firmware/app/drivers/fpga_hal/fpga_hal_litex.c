@@ -118,6 +118,14 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 	if (!dev) {
 		return -ENODEV;
 	}
+
+	int ret = fpga_hal_stream_slot_check(false, stream_id,
+			dst_ip->s_addr != 0 && channel_count > 0 &&
+			samples_per_pkt > 0);
+
+	if (ret < 0) {
+		return ret;
+	}
 	return eth_litex_write_tx_stream_config(dev, stream_id, dst_ip,
 						channel_count, samples_per_pkt,
 						ch_ids, num_ch_ids, ssrc);
@@ -135,6 +143,13 @@ int fpga_hal_write_rx_stream_config(uint8_t stream_id,
 
 	if (!dev) {
 		return -ENODEV;
+	}
+
+	int ret = fpga_hal_stream_slot_check(true, stream_id,
+					     dst_ip->s_addr != 0);
+
+	if (ret < 0) {
+		return ret;
 	}
 	return eth_litex_write_rx_stream_config(dev, stream_id, dst_ip,
 						dst_port, ch_map,

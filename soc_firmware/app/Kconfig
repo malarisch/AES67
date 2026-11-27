@@ -27,6 +27,49 @@ config AES67_PTP_SOFTWARE
 	  with the FPGA_HAL backend choice (PTP -> NET_SOCKETS -> ... -> SPI).
 	  CONFIG_PTP is enabled in prj.conf instead.
 
+config AES67_MAX_TX_STREAMS
+	int "TX stream table size"
+	default 8
+	range 1 32
+	help
+	  Number of TX stream slots the firmware manages (stream tables,
+	  persistence, web API, SAP/mDNS/RTSP announcers, NMOS senders,
+	  AES70). The gateware's stream config RAM holds up to 32 slots; the
+	  number a bitstream implements is read from its system_cfg CSRs at
+	  boot and enforced on every write, so this only needs to cover the
+	  largest gateware the image is meant for. Every slot costs RAM in
+	  each of those tables and makes the config/status JSON documents
+	  longer - check their buffers before going far beyond the default.
+
+config AES67_MAX_RX_STREAMS
+	int "RX stream table size"
+	default 8
+	range 1 32
+	help
+	  Number of RX stream slots the firmware manages. See
+	  AES67_MAX_TX_STREAMS. The per-stream underrun flags are a 32-bit
+	  mask (one bit per slot).
+
+config AES67_NCO_UNITS_PER_PPB
+	int "Media-clock NCO increment units per ppb (software PTP)"
+	default 55340
+	range 0 1000000
+	depends on AES67_PTP_SOFTWARE
+	help
+	  Conversion factor of the software media-clock rate loop
+	  (ptp_clock_aes67.c): 48-bit NCO increment units per ppb,
+	    round(fs * 512 / sys_clk * 2^32 / 1e9 * 2^16)
+	  (NCO_PPB_SCALE in FPGA/ptp/wallclock_nco.vhd). It depends on the
+	  gateware's wallclock sys_clk, which is a build parameter
+	  (SYS_CLK_NS_PER_TICK in system_cfg_pkg.vhd) and not readable at
+	  runtime:
+	    55340 = 48 kHz at 125 MHz (SYS_CLK_NS_PER_TICK = 8, default)
+	    69175 = 48 kHz at 100 MHz (SYS_CLK_NS_PER_TICK = 10)
+	  Same meaning as the nco_units_per_ppb parameter of the Linux
+	  aes67_eth driver. 0 disables the rate loop (the media clock then
+	  free-runs on the crystal, corrected only by the gateware's phase
+	  pull).
+
 # Extends the symbol of the same name from Zephyr's ESP32 WiFi driver
 # (drivers/wifi/esp32/Kconfig.esp32), where it is hidden behind `if
 # WIFI_ESP32`. The ESP32-S3 linker script keys the placement of the whole

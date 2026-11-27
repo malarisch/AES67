@@ -44,8 +44,9 @@ struct eth_litex_data {
 	struct k_sem rx_sem;           /* Signaled by ISR on RX packet */
 	bool link_up;                  /* Cached link state for edge detection */
 
-	/* Word-aligned: the packed eth_buf copy loops move 32-bit words. */
-	uint8_t rx_buf[ETH_LITEX_MAX_PKT_SIZE + ETH_LITEX_RX_TRAILER_MAX] __aligned(4);
+
+	uint8_t rx_buf[ROUND_UP(ETH_LITEX_MAX_PKT_SIZE + 4 +
+				ETH_LITEX_RX_TRAILER_MAX, 4)] __aligned(4);
 	uint8_t tx_buf[ETH_LITEX_MAX_PKT_SIZE] __aligned(4);
 
 	K_KERNEL_STACK_MEMBER(rx_stack, CONFIG_ETH_LITEX_RX_STACK_SIZE);
@@ -135,9 +136,17 @@ int eth_litex_write_ptp_config(const struct device *dev,
 {
 	ARG_UNUSED(dev);
 
+	/* The registers of the FPGA's own PTP stack are absent from a bridge
+	 * generated with --no-hw-ptp-csr (software-PTP-only gateware). */
+#if AES67_HAVE_HW_PTP_CSRS
 	litex_csr_write(CSR_AES67_CSR_PTP_TIME_SOURCE_ADDR, time_source);
 	litex_csr_write(CSR_AES67_CSR_PTP_LOG_MSG_INTERVAL_ADDR, (uint8_t)log_msg_interval);
 	litex_csr_write(CSR_AES67_CSR_PTP_ANNOUNCE_MSG_INTERVAL_ADDR, (uint8_t)log_announce_interval);
+#else
+	ARG_UNUSED(time_source);
+	ARG_UNUSED(log_msg_interval);
+	ARG_UNUSED(log_announce_interval);
+#endif
 
 	return 0;
 }
@@ -146,8 +155,12 @@ bool eth_litex_read_ptp_leader_id(const struct device *dev, uint8_t leader_clock
 {
 	ARG_UNUSED(dev);
 
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t id_lo = litex_csr_read(CSR_AES67_CSR_PTP_LEADER_ID_LO_ADDR);
 	uint32_t id_hi = litex_csr_read(CSR_AES67_CSR_PTP_LEADER_ID_HI_ADDR);
+#else
+	uint32_t id_lo = 0, id_hi = 0;
+#endif
 
 	leader_clock_id[0] = (uint8_t)(id_hi >> 24);
 	leader_clock_id[1] = (uint8_t)(id_hi >> 16);
@@ -167,10 +180,17 @@ int eth_litex_write_ptp_gm_quality(const struct device *dev,
 {
 	ARG_UNUSED(dev);
 
+#if AES67_HAVE_HW_PTP_CSRS
 	litex_csr_write(CSR_AES67_CSR_PTP_GM_PRIORITY1_ADDR, priority1);
 	litex_csr_write(CSR_AES67_CSR_PTP_GM_PRIORITY2_ADDR, priority2);
 	litex_csr_write(CSR_AES67_CSR_PTP_GM_CLOCK_CLASS_ADDR, clock_class);
 	litex_csr_write(CSR_AES67_CSR_PTP_GM_CLOCK_ACCURACY_ADDR, clock_accuracy);
+#else
+	ARG_UNUSED(priority1);
+	ARG_UNUSED(priority2);
+	ARG_UNUSED(clock_class);
+	ARG_UNUSED(clock_accuracy);
+#endif
 
 	return 0;
 }
@@ -190,15 +210,24 @@ bool eth_litex_read_ppb_counts(const struct device *dev,
 uint32_t eth_litex_read_path_delay(const struct device *dev)
 {
 	ARG_UNUSED(dev);
-	/* Always in the bridge CSR map; a software-PTP FPGA reads 0 and the
-	 * caller sources the value from the Zephyr PTP stack instead. */
+	/* A software-PTP FPGA reads 0 (or, built --no-hw-ptp-csr, has no such
+	 * register) and the caller sources the value from the Zephyr PTP
+	 * stack instead. */
+#if AES67_HAVE_HW_PTP_CSRS
 	return litex_csr_read(CSR_AES67_CSR_PTP_PATH_DELAY_ADDR);
+#else
+	return 0;
+#endif
 }
 
 uint32_t eth_litex_read_ptp_offset(const struct device *dev)
 {
 	ARG_UNUSED(dev);
+#if AES67_HAVE_HW_PTP_CSRS
 	return litex_csr_read(CSR_AES67_CSR_PTP_OFFSET_ADDR);
+#else
+	return 0;
+#endif
 }
 
 uint32_t eth_litex_read_status(const struct device *dev)
@@ -211,11 +240,16 @@ uint32_t eth_litex_read_status(const struct device *dev)
  *
  * The StreamConfigRAM modules are Wishbone-mapped with 1 byte per 32-bit word.
  * TX_STREAM_CFG_BASE = 0x90004000, RX_STREAM_CFG_BASE = 0x90005000.
- * Each stream occupies 32 bytes (addresses stream_id*32 .. stream_id*32+31).
+ * Each stream occupies 32 bytes (addresses stream_id*32 .. stream_id*32+31),
+ * up to 32 slots (10-bit RAM address); the HAL checks the slot against what
+ * the bitstream implements before calling in here.
  * Byte layout documented in config_ram_address_map.md.
  */
 
-static inline void stream_cfg_write_byte(uintptr_t base, uint8_t addr, uint8_t val)
+#define STREAM_CFG_SLOTS       32
+#define STREAM_CFG_SLOT_BYTES  32
+
+static inline void stream_cfg_write_byte(uintptr_t base, uint16_t addr, uint8_t val)
 {
 	volatile uint32_t *p = (volatile uint32_t *)(base + ((uint32_t)addr << 2));
 	*p = val;
@@ -232,7 +266,7 @@ int eth_litex_write_tx_stream_config(const struct device *dev,
 {
 	ARG_UNUSED(dev);
 
-	if (stream_id > 7) {
+	if (stream_id >= STREAM_CFG_SLOTS || num_ch_ids > 8) {
 		return -EINVAL;
 	}
 
@@ -241,7 +275,7 @@ int eth_litex_write_tx_stream_config(const struct device *dev,
 
 	memset(buf, 0, sizeof(buf));
 
-	buf[0]  = stream_id & 0x07;
+	buf[0]  = stream_id;
 	buf[1]  = ip[0];
 	buf[2]  = ip[1];
 	buf[3]  = ip[2];
@@ -262,7 +296,7 @@ int eth_litex_write_tx_stream_config(const struct device *dev,
 	/* Write all 20 bytes to the TX stream config RAM.
 	 * The FPGA-side StreamConfigRAM computes the actual RAM address
 	 * from stream_id (byte 0), so we write to Wishbone offset 0..19. */
-	uint8_t base_addr = stream_id * 32;
+	uint16_t base_addr = (uint16_t)stream_id * STREAM_CFG_SLOT_BYTES;
 	for (uint8_t i = 0; i < 20; i++) {
 		stream_cfg_write_byte(TX_STREAM_CFG_BASE, base_addr + i, buf[i]);
 	}
@@ -298,6 +332,10 @@ int eth_litex_write_rx_stream_config(const struct device *dev,
 	uint8_t buf[17];
 	const uint8_t *ip = (const uint8_t *)&dst_ip->s_addr;
 
+	if (stream_id >= STREAM_CFG_SLOTS) {
+		return -EINVAL;
+	}
+
 	memset(buf, 0, sizeof(buf));
 
 	/* Bytes 0..3: destination IP address (network byte order) */
@@ -320,7 +358,7 @@ int eth_litex_write_rx_stream_config(const struct device *dev,
 	buf[16] = samples_per_channel;
 
 	/* Write 17 config bytes directly to the stream config RAM */
-	uint8_t base_addr = stream_id * 32;
+	uint16_t base_addr = (uint16_t)stream_id * STREAM_CFG_SLOT_BYTES;
 	for (uint8_t i = 0; i < 17; i++) {
 		stream_cfg_write_byte(RX_STREAM_CFG_BASE, base_addr + i, buf[i]);
 	}
@@ -344,8 +382,9 @@ int eth_litex_write_ptp_tuning(const struct device *dev,
 	}
 
 	/* Servo tuning CSRs exist only when the aes67_bridge is built with the
-	 * servo (default for software PTP; dropped via --no-servo-csr when the FPGA
-	 * configures the servo statically). The parser CSRs below are always present. */
+	 * servo (dropped via --no-servo-csr when the FPGA configures the servo
+	 * statically); the parser CSRs below belong to the hardware-PTP group
+	 * (dropped via --no-hw-ptp-csr). */
 #ifdef CSR_AES67_CSR_SERVO_KP_GAIN_ADDR
 	litex_csr_write(CSR_AES67_CSR_SERVO_KP_GAIN_ADDR, (uint8_t)t->kp_gain);
 	litex_csr_write(CSR_AES67_CSR_SERVO_KI_GAIN_ADDR, (uint8_t)t->ki_gain);
@@ -359,12 +398,14 @@ int eth_litex_write_ptp_tuning(const struct device *dev,
 	litex_csr_write(CSR_AES67_CSR_SERVO_LOCK_COUNT_THRESHOLD_ADDR, t->lock_count_threshold);
 #endif
 
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t mf = (t->min_filter_enable ? 1u : 0u) |
 		      ((uint32_t)t->min_filter_active_depth << 8);
 	litex_csr_write(CSR_AES67_CSR_PARSER_MIN_FILTER_ADDR, mf);
 
 	litex_csr_write(CSR_AES67_CSR_PARSER_DELAY_ASYMMETRY_NS_ADDR,
 			(uint32_t)t->delay_asymmetry_ns);
+#endif
 
 	return 0;
 }
@@ -404,12 +445,18 @@ void eth_litex_read_ptp_tuning(const struct device *dev,
 	t->lock_count_threshold = 0;
 #endif
 
+#if AES67_HAVE_HW_PTP_CSRS
 	uint32_t mf = litex_csr_read(CSR_AES67_CSR_PARSER_MIN_FILTER_ADDR);
 	t->min_filter_enable       = (mf & 0x1) != 0;
 	t->min_filter_active_depth = (uint8_t)((mf >> 8) & 0xFF);
 
 	t->delay_asymmetry_ns      = (int32_t)litex_csr_read(
 		CSR_AES67_CSR_PARSER_DELAY_ASYMMETRY_NS_ADDR);
+#else
+	t->min_filter_enable       = false;
+	t->min_filter_active_depth = 0;
+	t->delay_asymmetry_ns      = 0;
+#endif
 }
 
 void eth_litex_read_ptp_monitor(const struct device *dev,
@@ -470,9 +517,13 @@ int eth_litex_set_ptp_reset(const struct device *dev, bool held_in_reset)
  * (eth_litex_buf_packed(), from the eth_buf bytes_per_word CSR):
  *
  *   packed:  4 payload bytes per 32-bit word, little-endian lanes.
- *            RX words 0x000..0x17B, TX words 0x800..0x97B.
+ *            RX words 0x000.., TX words 0x800..0x97B.
  *   legacy:  1 payload byte per word (lower 8 bits valid).
  *            RX words 0x000..0x5ED, TX words 0x800..0xDED.
+ *
+ * RX is a window onto the FPGA-side RX ring (the only RX frame storage,
+ * litex_eth_buffer_bridge.vhd): word 0 is always the start of the published
+ * head frame, read through the ring's 32-bit port on the SoC clock.
  */
 
 static inline void eth_buf_write_byte(uint16_t offset, uint8_t val)
@@ -644,7 +695,10 @@ static void eth_litex_isr(const struct device *dev)
 	/* Unconditionally disable EventManager + clear pending.
 	 * Skip the ev_pending READ — if the Wishbone bus hangs on
 	 * CSR reads during IRQ context, this avoids it entirely.
-	 * RX thread will re-enable after processing. */
+	 * RX thread will re-enable after processing. With the level event
+	 * (single-access gateware) the disable is what drops the request —
+	 * its pending bit follows "frame published" and cannot be cleared;
+	 * the clear below then only wipes a latched rx_ready edge. */
 	litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, 0);
 	litex_csr_write(CSR_ETH_BUF_EV_PENDING_ADDR, ETH_BUF_EV_RX_READY);
 	rx_dbg.irq++;
@@ -732,18 +786,27 @@ static void eth_litex_tx_thread(void *p1, void *p2, void *p3)
 		/* Write packet data to TX buffer */
 		eth_buf_write_packet(data->tx_buf, len);
 
-		/* Set TX length */
-		litex_csr_write(CSR_ETH_BUF_TX_LEN_ADDR, len);
+		if (eth_litex_buf_fast()) {
+			/* Length + transmit request in one write: the gateware
+			 * sets tx_len and holds the request for the mac_tx
+			 * synchroniser itself (no ctrl read-modify-write, no
+			 * busy-wait). */
+			litex_csr_write(CSR_ETH_BUF_TX_SEND_ADDR, len);
+		} else {
+			/* Set TX length */
+			litex_csr_write(CSR_ETH_BUF_TX_LEN_ADDR, len);
 
-		LOG_DBG("TX: pulsing tx_request");
+			LOG_DBG("TX: pulsing tx_request");
 
-		/* Assert eth_tx_request and hold long enough for CDC capture.
-		 * The FPGA synchronises this signal through a 2-FF chain clocked
-		 * by mac_tx_clock (≥2.5 MHz → ≤400ns period).  We need the pulse
-		 * to span at least 3 mac_tx_clock edges, so 2µs is safe. */
-		eth_litex_ctrl_set_bits(dev, AES67_CTRL_ETH_TX_REQUEST);
-		k_busy_wait(2);
-		eth_litex_ctrl_clear_bits(dev, AES67_CTRL_ETH_TX_REQUEST);
+			/* Assert eth_tx_request and hold long enough for CDC
+			 * capture. The FPGA synchronises this signal through a
+			 * 2-FF chain clocked by mac_tx_clock (≥2.5 MHz → ≤400ns
+			 * period).  We need the pulse to span at least 3
+			 * mac_tx_clock edges, so 2µs is safe. */
+			eth_litex_ctrl_set_bits(dev, AES67_CTRL_ETH_TX_REQUEST);
+			k_busy_wait(2);
+			eth_litex_ctrl_clear_bits(dev, AES67_CTRL_ETH_TX_REQUEST);
+		}
 
 #ifdef CONFIG_AES67_PTP_SOFTWARE
 		/* PTP event frames need their egress timestamp reported back to
@@ -796,16 +859,44 @@ static void eth_litex_tx_thread(void *p1, void *p2, void *p3)
 
 /* ---- RX path ---- */
 
-/* Acknowledge the presented RX frame. The ack level crosses into the MAC RX
- * clock domain through a 2-FF synchronizer + edge detector (same CDC as
- * eth_tx_request): back-to-back CSR writes make a ~50ns pulse the 50MHz
- * (RMII) — or 2.5MHz (10M MII) — sampling misses, which re-delivers the same
- * frame on the next poll and stalls the RX FIFO drain. Hold it wide. */
+/* Release the presented RX frame.
+ *
+ * Single-access gateware: one rx_pop write (the RX ring's reader runs on the
+ * SoC clock, the pop is a one-cycle strobe).
+ *
+ * Legacy: rx_ack 1 -> 0. On gateware before the RX ring rework the ack level
+ * crossed into the MAC RX clock domain through a 2-FF synchronizer + edge
+ * detector (same CDC as eth_tx_request): back-to-back CSR writes make a
+ * ~50ns pulse the 50MHz (RMII) — or 2.5MHz (10M MII) — sampling misses,
+ * which re-delivers the same frame on the next poll and stalls the RX FIFO
+ * drain. Hold it wide. */
 static void eth_litex_rx_ack(void)
 {
+	if (eth_litex_buf_fast()) {
+		litex_csr_write(CSR_ETH_BUF_RX_POP_ADDR, 1);
+		return;
+	}
 	litex_csr_write(CSR_ETH_BUF_RX_ACK_ADDR, 1);
 	k_busy_wait(2);
 	litex_csr_write(CSR_ETH_BUF_RX_ACK_ADDR, 0);
+}
+
+/* Is a frame published, and how long is it (payload + FCS + trailer)?
+ * rx_head delivers both in one read; the legacy pair reads rx_ready first —
+ * rx_len is only valid while it is set. */
+static bool eth_litex_rx_head(uint16_t *raw_len)
+{
+	if (eth_litex_buf_fast()) {
+		uint32_t head = litex_csr_read(CSR_ETH_BUF_RX_HEAD_ADDR);
+
+		*raw_len = (uint16_t)(head & ETH_BUF_RX_HEAD_LEN);
+		return (head & ETH_BUF_RX_HEAD_VALID) != 0;
+	}
+	if (!(litex_csr_read(CSR_ETH_BUF_RX_READY_ADDR) & 0x01)) {
+		return false;
+	}
+	*raw_len = litex_csr_read(CSR_ETH_BUF_RX_LEN_ADDR) & 0xFFFF;
+	return true;
 }
 
 static void eth_litex_rx_thread(void *p1, void *p2, void *p3)
@@ -834,15 +925,19 @@ static void eth_litex_rx_thread(void *p1, void *p2, void *p3)
 		}
 
 		/* Check if a packet is ready */
-		uint32_t ready = litex_csr_read(CSR_ETH_BUF_RX_READY_ADDR);
-		if (!(ready & 0x01)) {
+		uint16_t raw_len = 0;
+
+		if (!eth_litex_rx_head(&raw_len)) {
 			/* Re-enable EventManager in case ISR disabled it but
-			 * no packet was actually ready (race with ack). */
-			litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, ETH_BUF_EV_RX_READY);
+			 * no packet was actually ready (race with ack). The
+			 * event follows the loaded bitstream (level event on
+			 * single-access gateware), which is only known once
+			 * main() has loaded system_cfg — every re-enable
+			 * picks the current one. */
+			litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, eth_litex_rx_event());
 			continue;
 		}
 
-		uint16_t raw_len = litex_csr_read(CSR_ETH_BUF_RX_LEN_ADDR) & 0xFFFF;
 		uint16_t pkt_len;
 
 		/* PTP_IN_SOFTWARE gateware appends a 5-byte timestamp trailer
@@ -879,7 +974,12 @@ static void eth_litex_rx_thread(void *p1, void *p2, void *p3)
 					LOG_WRN("RX trailer corrupt (%02x .. %02x) - dropping ts",
 						data->rx_buf[t],
 						data->rx_buf[t + 4]);
-				} else {
+				} else if (t >= 4 &&
+					   eth_litex_is_ptp_event(data->rx_buf,
+								  t - 4)) {
+					/* Only PTP event messages need the
+					 * timestamp (it costs wallclock
+					 * reads). */
 					aes67_ptp_reconstruct(data->rx_buf[t],
 							      ts_nsec, &rx_ts);
 					rx_have_ts = true;
@@ -895,7 +995,7 @@ static void eth_litex_rx_thread(void *p1, void *p2, void *p3)
 		if (pkt_len < 14 || pkt_len > ETH_LITEX_MAX_PKT_SIZE) {
 			LOG_WRN("RX invalid len %u (raw %u)", pkt_len, raw_len);
 			eth_litex_rx_ack();
-			litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, ETH_BUF_EV_RX_READY);
+			litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, eth_litex_rx_event());
 			continue;
 		}
 
@@ -958,8 +1058,10 @@ static void eth_litex_rx_thread(void *p1, void *p2, void *p3)
 		}
 
 		/* Re-enable EventManager IRQ (ISR disables it to prevent
-		 * re-entry while the pending clear propagates). */
-		litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, ETH_BUF_EV_RX_READY);
+		 * re-entry while the pending clear propagates). With the level
+		 * event a further queued frame raises the interrupt again
+		 * right here. */
+		litex_csr_write(CSR_ETH_BUF_EV_ENABLE_ADDR, eth_litex_rx_event());
 
 		/* Allocate net_pkt and deliver to stack */
 		struct net_pkt *pkt = net_pkt_rx_alloc_with_buffer(
