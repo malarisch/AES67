@@ -22,7 +22,8 @@ use work.system_cfg_pkg.all;
 entity aes67_openaudiofpga is
     generic(
         syscfg : t_global_system_cfg :=
-            with_soc_type(with_ext_pll_mclk(global_system_cfg_x32, true), EXTERNAL_WB)
+            with_soc_type(with_ext_pll_mclk(global_system_cfg_x32, true), EXTERNAL_WB);
+        hw_ptp : boolean := false
     );
     port(
         sys_clk_i      : in  std_logic;   -- 100 MHz
@@ -67,6 +68,16 @@ architecture rtl of aes67_openaudiofpga is
     -- spibone_miso of soc_top is an inout with an initial value: Synplify wants it
     -- connected even though there is no SPIBone in EXTERNAL_WB mode
     signal spibone_miso_nc : std_logic;
+
+    function f_cfg return t_global_system_cfg is
+        variable r : t_global_system_cfg := syscfg;
+    begin
+        if hw_ptp then
+            r.PTP_IN_SOFTWARE := false;
+        end if;
+        return r;
+    end function;
+    constant cfg : t_global_system_cfg := f_cfg;
 begin
     assert syscfg.SYS_CLK_NS_PER_TICK = 10 and syscfg.CLK_IN_SPEED = 100
         report "aes67_openaudiofpga: syscfg must describe a direct 100 MHz sys_clk"
@@ -80,7 +91,7 @@ begin
 
     soc_top_inst: entity work.soc_top
         generic map(
-            syscfg => syscfg
+            syscfg => cfg
         )
         port map(
             rst_n_i              => rst_n_i,
