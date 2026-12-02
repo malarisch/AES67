@@ -20,9 +20,16 @@ static int nobjs;
 static struct oca_session sessions[AES70_MAX_SESSIONS] AES67_BIG_BSS;
 
 /* Last value seen per notifiable property, per object (same index as
- * objs[]). Only consulted for objects somebody subscribed to. */
+ * objs[]). Only consulted for objects somebody subscribed to.
+ * With AES70_SNAP_HASH only a 32-bit hash of the value is kept (0 = none):
+ * 4 instead of 53 bytes per slot for targets short of RAM, at the price of
+ * a change going unnoticed with probability 2^-32. */
+#ifdef AES70_SNAP_HASH
+static uint32_t snap[AES70_MAX_OBJECTS][OCA_NOTIFY_SLOTS];
+#else
 static struct oca_value snap[AES70_MAX_OBJECTS][OCA_NOTIFY_SLOTS] AES67_BIG_BSS;
 static bool snap_valid[AES70_MAX_OBJECTS][OCA_NOTIFY_SLOTS];
+#endif
 
 static uint8_t tx_buf[AES70_TX_BUF_SIZE] AES67_BIG_BSS;
 /* Scratch for one marshaled event payload. */
@@ -78,7 +85,11 @@ void aes70_core_init(void)
 	memset(objs, 0, sizeof(objs));
 	nobjs = 0;
 	memset(sessions, 0, sizeof(sessions));
+#ifdef AES70_SNAP_HASH
+	memset(snap, 0, sizeof(snap));
+#else
 	memset(snap_valid, 0, sizeof(snap_valid));
+#endif
 	model_dirty = false;
 	last_scan_ms = 0;
 }
@@ -203,6 +214,7 @@ static bool read_value(struct ocp1_reader *r, uint8_t vt, struct oca_value *v)
 	return !r->err;
 }
 
+#ifndef AES70_SNAP_HASH
 static bool value_equal(const struct oca_value *a, const struct oca_value *b)
 {
 	if (a->vt != b->vt) {
@@ -217,6 +229,53 @@ static bool value_equal(const struct oca_value *a, const struct oca_value *b)
 	case OCA_VT_STR:  return strcmp(a->str, b->str) == 0;
 	default: return true;
 	}
+}
+#endif
+
+#ifdef AES70_SNAP_HASH
+static uint32_t value_hash(const struct oca_value *v)
+{
+	const uint8_t *d = (const uint8_t *)&v->i32;
+	size_t n;
+	uint32_t h = (2166136261u ^ v->vt) * 16777619u;	/* FNV-1a */
+
+	switch (v->vt) {
+	case OCA_VT_BOOL: d = (const uint8_t *)&v->b; n = sizeof(v->b); break;
+	case OCA_VT_U8:   d = &v->u8; n = 1; break;
+	case OCA_VT_U16:  d = (const uint8_t *)&v->u16; n = 2; break;
+	case OCA_VT_I32:  n = 4; break;
+	case OCA_VT_F32:  d = (const uint8_t *)&v->f32; n = 4; break;
+	case OCA_VT_STR:  d = (const uint8_t *)v->str; n = strlen(v->str); break;
+	default:          n = 0; break;
+	}
+	while (n--) {
+		h = (h ^ *d++) * 16777619u;
+	}
+	return h ? h : 1;
+}
+#endif
+
+/* Compare a value with the snapshot of its slot / store it there
+ * (v == NULL: no snapshot). */
+static bool snap_same(int idx, int slot, const struct oca_value *v)
+{
+#ifdef AES70_SNAP_HASH
+	return snap[idx][slot] == value_hash(v);
+#else
+	return snap_valid[idx][slot] && value_equal(&snap[idx][slot], v);
+#endif
+}
+
+static void snap_store(int idx, int slot, const struct oca_value *v)
+{
+#ifdef AES70_SNAP_HASH
+	snap[idx][slot] = v != NULL ? value_hash(v) : 0;
+#else
+	snap_valid[idx][slot] = v != NULL;
+	if (v != NULL) {
+		snap[idx][slot] = *v;
+	}
+#endif
 }
 
 static int errno_to_status(int err)
@@ -826,14 +885,15 @@ static void snapshot_object(struct oca_object *obj)
 
 	for (int i = 0; i < obj->kind->nprops && slot < OCA_NOTIFY_SLOTS; i++) {
 		const struct oca_prop *p = &obj->kind->props[i];
+		struct oca_value v;
 
 		if (!(p->flags & OCA_PF_NOTIFY)) {
 			continue;
 		}
-		memset(&snap[idx][slot], 0, sizeof(snap[idx][slot]));
-		snap[idx][slot].vt = p->vt;
-		snap_valid[idx][slot] = obj->get != NULL &&
-			obj->get(obj, (uint8_t)i, &snap[idx][slot]) == 0;
+		memset(&v, 0, sizeof(v));
+		v.vt = p->vt;
+		snap_store(idx, slot, obj->get != NULL &&
+			   obj->get(obj, (uint8_t)i, &v) == 0 ? &v : NULL);
 		slot++;
 	}
 }
@@ -1262,10 +1322,8 @@ static void scan_object(struct oca_object *obj, int64_t now_ms)
 		memset(&v, 0, sizeof(v));
 		v.vt = p->vt;
 		if (obj->get(obj, (uint8_t)i, &v) == 0) {
-			if (!snap_valid[idx][slot] ||
-			    !value_equal(&snap[idx][slot], &v)) {
-				snap[idx][slot] = v;
-				snap_valid[idx][slot] = true;
+			if (!snap_same(idx, slot, &v)) {
+				snap_store(idx, slot, &v);
 				emit_property_changed(obj, p, &v, now_ms);
 			}
 		}
