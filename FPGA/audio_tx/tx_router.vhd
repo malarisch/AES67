@@ -148,7 +148,7 @@ architecture Behavioral of tx_router is
         LOAD_SSRC1, LOAD_SSRC2, LOAD_SSRC3, LOAD_SSRC4,
         LOAD_MAC1, LOAD_MAC2, LOAD_MAC3, LOAD_MAC4, LOAD_MAC5, LOAD_MAC6,
         LOAD_PORT1, LOAD_PORT2,
-        ASSERT_START, WAIT_TX_EN_HIGH, WAIT_TX_BUSY_LOW
+        ASSERT_START, WAIT_TX_EN_HIGH, WAIT_TX_EN_LOW, WAIT_TX_BUSY_LOW
     );
     signal tx_state : t_tx_state := IDLE;
 
@@ -480,6 +480,10 @@ begin
                 when WAIT_TX_EN_HIGH =>
                     if tx_en_sync = '1' then
                         audio_packet_tx_start_o <= '0';
+                        tx_state <= WAIT_TX_EN_LOW;
+                    end if;
+             when WAIT_TX_EN_LOW =>
+                    if tx_en_sync = '0' then
                         tx_state <= WAIT_TX_BUSY_LOW;
                     end if;
 
