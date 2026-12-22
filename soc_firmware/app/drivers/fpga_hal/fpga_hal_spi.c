@@ -223,7 +223,7 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 				    uint8_t num_ch_ids,
 				    uint32_t ssrc)
 {
-	uint8_t buf[20];
+	uint8_t buf[28];
 	const uint8_t *ip = (const uint8_t *)&dst_ip->s_addr;
 	uint32_t addr = stream_slot_addr(TX_STREAM_CFG_BASE, TX_STREAM_CFG_SIZE,
 					 stream_id, sizeof(buf));
@@ -256,7 +256,38 @@ int fpga_hal_write_tx_stream_config(uint8_t stream_id,
 	buf[18] = (uint8_t)(ssrc >> 8);
 	buf[19] = (uint8_t)(ssrc);
 
-	return spibone_write_burst(addr, buf, sizeof(buf));
+	/* Bytes 20-25: destination MAC, bytes 26-27: destination UDP port
+	 * (big-endian). The FPGA sends both exactly as written. A multicast
+	 * group maps onto its Ethernet group MAC 01:00:5E + low 23 bits of
+	 * the IP (RFC 1112); a unicast destination would need the resolved
+	 * next-hop MAC, which is not supported (MAC stays all zero). */
+	if ((ip[0] & 0xF0) == 0xE0) {
+		buf[20] = 0x01;
+		buf[21] = 0x00;
+		buf[22] = 0x5E;
+		buf[23] = ip[1] & 0x7F;
+		buf[24] = ip[2];
+		buf[25] = ip[3];
+	}
+	buf[26] = AES67_TX_RTP_PORT >> 8;
+	buf[27] = AES67_TX_RTP_PORT & 0xFF;
+
+	/* Byte 6 (samples per packet) switches the stream on (>= 5) or off
+	 * (0): it is written first as 0 and last as its value, so the FPGA
+	 * never sends from a half-written slot. */
+	static const uint8_t off;
+
+	ret = spibone_write_burst(addr + (6 << 2), &off, 1);
+	if (ret == 0) {
+		ret = spibone_write_burst(addr, buf, 6);
+	}
+	if (ret == 0) {
+		ret = spibone_write_burst(addr + (7 << 2), &buf[7], sizeof(buf) - 7);
+	}
+	if (ret == 0) {
+		ret = spibone_write_burst(addr + (6 << 2), &buf[6], 1);
+	}
+	return ret;
 }
 
 int fpga_hal_write_rx_stream_config(uint8_t stream_id,

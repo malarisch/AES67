@@ -8,7 +8,7 @@ entity tx_sample_buffer is
     (
         samples_per_channel_depth : integer := 64; -- number of samples per channel to buffer (power of two: media-clock-derived pointer)
         global_channel_count : integer := 16; -- number of channels to buffer
-        bytes_per_sample : integer := 3; -- wire bytes per sample (RTP L24 = 3). Internal RAM slot is 4.
+        bytes_per_sample : integer := 3; -- bytes per sample (RTP L24 = 3); one RAM word holds one sample
         ENABLE_METERING: boolean := true;
 
         -- TDM serial input frontend (symmetric to rx_ringbuffer's TDM output).
@@ -47,8 +47,10 @@ entity tx_sample_buffer is
 
         wr_ready_o					: out std_logic := '0';
 
+        -- Read port: one whole sample per address
+        -- (address = {sample position, channel}, see sample_addr)
         read0Addr		: in unsigned(15 downto 0);
-		data0_out		: out std_logic_vector(7 downto 0); -- 8 bit
+		data0_out		: out std_logic_vector(bytes_per_sample * 8 - 1 downto 0);
 
         metering_signal_o : out std_logic_vector(global_channel_count - 1 downto 0);
         metering_clip_o : out std_logic_vector(global_channel_count - 1 downto 0);
@@ -57,9 +59,9 @@ entity tx_sample_buffer is
         -- ===== Simulation backdoor into sample_ram (see SIM_SAMPLE_RAM_BACKDOOR) =====
         dbg_wr_en_i   : in  std_logic := '0';
         dbg_wr_addr_i : in  unsigned(15 downto 0) := (others => '0');
-        dbg_wr_data_i : in  std_logic_vector(7 downto 0) := (others => '0');
+        dbg_wr_data_i : in  std_logic_vector(bytes_per_sample * 8 - 1 downto 0) := (others => '0');
         dbg_rd_addr_i : in  unsigned(15 downto 0) := (others => '0');
-        dbg_rd_data_o : out std_logic_vector(7 downto 0)
+        dbg_rd_data_o : out std_logic_vector(bytes_per_sample * 8 - 1 downto 0)
 	);
 end entity;
 
@@ -76,49 +78,45 @@ architecture Behavioral of tx_sample_buffer is
         return result;
     end function;
 
-    -- Internal RAM slot = 4 bytes per sample (pad 24-bit -> 32-bit).
-    constant SLOT_BYTES   : integer := 4;
-    constant CHANNEL_STRIDE : integer := SLOT_BYTES;                       -- 4
-    constant SAMPLE_STRIDE  : integer := global_channel_count * SLOT_BYTES; -- ch * 4
-    constant SAMPLE_SHIFT   : integer := clog2(SAMPLE_STRIDE);              -- log2(ch*4)
+    -- The sample RAM holds one whole sample per word (24 bit for L24), so a RAM
+    -- address is just {sample position, channel}.
+    constant SAMPLE_BITS     : integer := bytes_per_sample * 8;
+    constant SAMPLE_IDX_BITS : integer := clog2(samples_per_channel_depth); -- bits of sample position within buffer
+    constant SAMPLE_SHIFT    : integer := clog2(global_channel_count);      -- bits of channel within address
 
-    -- Single (non-doubled) buffer, exactly 2**ADDR_BITS like rx_ringbuffer. The
-    -- write pointer is no longer exported; both the write sample base (here) and
-    -- the transmitter read pointer (tx_router) are derived from the media clock,
-    -- so the read window sits a fixed samples_per_packet behind the write head
-    -- with no overrun headroom needed. samples_per_channel_depth MUST be a power
-    -- of two (asserted below) so the low SAMPLE_IDX_BITS of the media clock index
-    -- the sample row directly.
-    constant AUDIO_BUFFER_LENGTH : integer := samples_per_channel_depth * global_channel_count * SLOT_BYTES;
-    constant ADDR_BITS       : integer := clog2(AUDIO_BUFFER_LENGTH);
-    constant SAMPLE_IDX_BITS : integer := ADDR_BITS - SAMPLE_SHIFT; -- = clog2(samples_per_channel_depth)
-    constant TDM_CH_BITS     : integer := SAMPLE_SHIFT - clog2(SLOT_BYTES); -- channel index of the TDM write address (all pins)
+    constant ADDR_BITS       : integer := SAMPLE_IDX_BITS + SAMPLE_SHIFT;
+    constant AUDIO_BUFFER_LENGTH : integer := 2**ADDR_BITS;
 
-    type t_sample_ram is array (0 to AUDIO_BUFFER_LENGTH - 1) of std_logic_vector(7 downto 0);
+    -- RAM address of the sample at ring position pos for channel ch
+    function sample_addr(pos : unsigned; ch : natural) return natural is
+    begin
+        return to_integer(shift_left(resize(pos, ADDR_BITS), SAMPLE_SHIFT) + to_unsigned(ch, ADDR_BITS));
+    end function;
+
+    type t_sample_ram is array (0 to AUDIO_BUFFER_LENGTH - 1) of std_logic_vector(SAMPLE_BITS - 1 downto 0);
    	signal sample_ram		: t_sample_ram := (others => (others => '0'));
-    signal sample_wr_ptr : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0;
     signal media_clock_latch: unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
     signal media_clock_latch2: unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
     signal zaudio_sync : std_logic := '0';
     signal zbclk : std_logic := '0';
 
-    -- Sample base byte address derived from the media clock latched on the falling
-    -- edge of the 50%-duty LR clock, where the media clock is stable (see
-    -- fs_halfduty_clk_i). Both capture frontends use THIS, not live media_clock_i.
-    -- = low SAMPLE_IDX_BITS of (media+1), shifted left by SAMPLE_SHIFT (no mod/mult).
+    -- The write sample position (media_clock_latch2) is derived from the media
+    -- clock latched on the falling edge of the 50%-duty LR clock, where the media
+    -- clock is stable (see fs_halfduty_clk_i): low SAMPLE_IDX_BITS of (media+1).
+    -- Both capture frontends use THIS, not live media_clock_i.
     signal fs_halfduty_sync : std_logic := '0';
-    signal wr_sample_base   : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0;
+    -- Sample position of the frame the parallel frontend is writing
+    signal wr_sample_pos    : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
 
     signal current_channel_id : integer range 0 to global_channel_count - 1 := 0;
     signal write_active : std_logic := '0';
-    signal byte_count : integer range 0 to bytes_per_sample - 1 := 0;
 
     -- Snapshot of audio_in taken atomically on the fs edge (parallel path only).
     signal audio_in_latched : std_logic_vector(audio_in'range) := (others => '0');
 
     -- Common RAM write port (driven by whichever input frontend is active)
     signal ram_wr_en : std_logic := '0';
-    signal ram_wr_data : std_logic_vector(7 downto 0) := (others => '0');
+    signal ram_wr_data : std_logic_vector(SAMPLE_BITS - 1 downto 0) := (others => '0');
     signal ram_wr_addr : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0;
     signal wr_ready_pending : std_logic := '0';
 
@@ -127,7 +125,6 @@ architecture Behavioral of tx_sample_buffer is
     signal metering_clear_i_sync2 : std_logic := '0';
     signal metering_clear_last : std_logic := '0';
 
-    constant SAMPLE_BITS : integer := bytes_per_sample * 8;
     constant CMP_BITS : integer := 9;
     constant CLIP_THRESHOLD   : unsigned(CMP_BITS - 1 downto 0) := to_unsigned(16#064#, CMP_BITS);
     constant SIGNAL_THRESHOLD : unsigned(CMP_BITS - 1 downto 0) := to_unsigned(16#001#, CMP_BITS);
@@ -137,10 +134,14 @@ architecture Behavioral of tx_sample_buffer is
     signal metering_valid_reg  : std_logic := '0';
 
     -- ===== TDM demux frontend signals (TDM_INPUT=true) =====
-    -- bit/slot counters, clocked on bclk edges, reset on fs edge.
-    signal tdm_bit_counter     : unsigned(clog2(TDM_CONFIG.tdm_channels * SLOT_BYTES * 8) - 1 downto 0) := (others => '0'); -- 0..31 within a slot
+    -- A TDM channel slot is 32 bit clocks: the sample MSB first, then pad bits.
+    constant TDM_SLOT_BITS : integer := 32;
+    -- bit counter over the frame, clocked on bclk edges, reset on fs edge:
+    -- low 5 bits = bit within the slot, upper bits = channel slot of the pin.
+    signal tdm_bit_counter     : unsigned(clog2(TDM_CONFIG.tdm_channels * TDM_SLOT_BITS) - 1 downto 0) := (others => '0');
 
-    type t_tdm_shift is array (0 to TDM_INPUTS - 1) of std_logic_vector(7 downto 0);
+    -- one sample per pin, shifted in MSB first
+    type t_tdm_shift is array (0 to TDM_INPUTS - 1) of std_logic_vector(SAMPLE_BITS - 1 downto 0);
     signal tdm_shift : t_tdm_shift := (others => (others => '0'));
 
     -- demux write FSM
@@ -166,7 +167,6 @@ begin
             zaudio_sync <= '0';
             zbclk <= '0';
             fs_halfduty_sync <= '0';
-            --wr_sample_base <= 0;
         elsif (rising_edge(sys_clk)) then
             metering_clear_i_sync1 <= metering_clear_i;
             metering_clear_i_sync2 <= metering_clear_i_sync1;
@@ -190,9 +190,6 @@ begin
     -- PARALLEL INPUT FRONTEND (TDM_INPUT = false)
     -- =========================================================================
     parallel_in_gen: if (TDM_INPUT = false) generate
-        wr_sample_base <= to_integer(
-                    media_clock_latch2
-                    & to_unsigned(0, SAMPLE_SHIFT));
         -- metering process (operates on audio_in)
         metering_proc_gen: if (ENABLE_METERING = true) generate
         process (sys_clk, reset_n)
@@ -217,16 +214,16 @@ begin
                 end if;
                 metering_valid_reg <= '0';
                 if (metering_active = '1') then
-                    if (metering_ch_id = global_channel_count - 1) then
-                        metering_active := '0';
-                    end if;
                     metering_sample_reg <=
                         audio_in((SAMPLE_BITS * (metering_ch_id + 1) - 1) downto (SAMPLE_BITS * metering_ch_id));
                     metering_ch_id_reg <= metering_ch_id;
-                    if byte_count = 0 then
-                        metering_valid_reg <= '1';
+                    metering_valid_reg <= '1';
+                    if (metering_ch_id = global_channel_count - 1) then
+                        metering_active := '0';
+                        metering_ch_id <= 0;
+                    else
+                        metering_ch_id <= metering_ch_id + 1;
                     end if;
-                    metering_ch_id <= metering_ch_id + 1;
                 end if;
                 if (metering_valid_reg = '1') then
                     v_sample_top := unsigned(metering_sample_reg(SAMPLE_BITS - 2 downto SAMPLE_BITS - 1 - CMP_BITS));
@@ -249,14 +246,13 @@ begin
             metering_clip_o <= (others=> '0');
         end generate;
 
-        -- Capture FSM: parallel audio_in -> RAM with 4-byte slots.
+        -- Capture FSM: parallel audio_in -> RAM, one sample (channel) per clock.
         process(sys_clk, reset_n)
         begin
             if reset_n = '0' then
-                sample_wr_ptr <= 0;
+                wr_sample_pos <= (others => '0');
                 current_channel_id <= 0;
                 write_active <= '0';
-                byte_count <= 0;
                 wr_ready_o <= '0';
                 wr_ready_pending <= '0';
                 ram_wr_en <= '0';
@@ -271,27 +267,22 @@ begin
                 if (zaudio_sync = '0' and fs_clk_i = '1') then
                     audio_in_latched <= audio_in;
                     write_active <= '1';
-                    sample_wr_ptr <= wr_sample_base;
+                    wr_sample_pos <= media_clock_latch2;
                 end if;
                 if write_active = '1' then
 
-                    ram_wr_data <= audio_in_latched((SAMPLE_BITS * current_channel_id) + (SAMPLE_BITS - 1 - byte_count*8)
-                                                    downto (SAMPLE_BITS * current_channel_id) + (SAMPLE_BITS - 8 - byte_count*8));
-                    ram_wr_addr <= sample_wr_ptr + current_channel_id * CHANNEL_STRIDE + byte_count;
+                    ram_wr_data <= audio_in_latched(SAMPLE_BITS * (current_channel_id + 1) - 1
+                                                    downto SAMPLE_BITS * current_channel_id);
+                    ram_wr_addr <= sample_addr(wr_sample_pos, current_channel_id);
                     ram_wr_en <= '1';
-                    if byte_count = bytes_per_sample - 1 then
-                        byte_count <= 0;
-                        if current_channel_id = global_channel_count - 1 then
-                            current_channel_id <= 0;
-                            -- No pointer increment: the next sample's base is
-                            -- re-latched from the media clock on the next fs edge.
-                            write_active <= '0';
-                            wr_ready_pending <= '1';
-                        else
-                            current_channel_id <= current_channel_id + 1;
-                        end if;
+                    if current_channel_id = global_channel_count - 1 then
+                        current_channel_id <= 0;
+                        -- No pointer increment: the next sample's position is
+                        -- re-latched from the media clock on the next fs edge.
+                        write_active <= '0';
+                        wr_ready_pending <= '1';
                     else
-                        byte_count <= byte_count + 1;
+                        current_channel_id <= current_channel_id + 1;
                     end if;
                 end if;
             end if;
@@ -304,33 +295,31 @@ begin
     -- =========================================================================
     tdm_in_gen: if (TDM_INPUT = true) generate
         
-
-        
-        -- ----- bclk-domain (sampled into sys_clk via edge detect) bit/slot counters -----
         tdm_ctrl_proc: process(bclk_sync_i, reset_n)
+            variable v_slot_bit : unsigned(4 downto 0); -- bit within the slot that this edge samples
         begin
             if reset_n = '0' then
                 tdm_bit_counter <= (others => '0');
                 tdm_shift <= (others => (others => '0'));
             elsif (rising_edge(bclk_sync_i) and TDM_CONFIG.data_is_valid_on_rising_bclk_edge = true) or (falling_edge(bclk_sync_i) and TDM_CONFIG.data_is_valid_on_rising_bclk_edge = false) then
 
-                -- bclk falling edge: sample one bit per pin
-                --if (bclk_sync_i = '0' and zbclk = '1') then
-                    tdm_bit_counter <= tdm_bit_counter + 1;
-                    for p in 0 to TDM_INPUTS - 1 loop
-                            tdm_shift(p) <= tdm_shift(p)(6 downto 0) & tdm_in_sync2(p);
-                    end loop;
-
-                --end if;
-
+                tdm_bit_counter <= tdm_bit_counter + 1;
+                v_slot_bit := tdm_bit_counter(4 downto 0) + 1;
 
                 -- frame sync: restart at channel 0 / bit 0
-                --if (fs_clk_i = '1' and zaudio_sync = '0') then
                 if (fs_clk_i = '1') then
                     tdm_bit_counter <= (others => '0');
+                    v_slot_bit := (others => '0');
+                end if;
+
+                if to_integer(v_slot_bit) < SAMPLE_BITS then
+                    for p in 0 to TDM_INPUTS - 1 loop
+                            tdm_shift(p) <= tdm_shift(p)(SAMPLE_BITS - 2 downto 0) & tdm_in_sync2(p);
+                    end loop;
                 end if;
             end if;
         end process;
+
         tdm_write_proc: process(sys_clk, reset_n)
         begin
             if reset_n = '0' then
@@ -345,7 +334,7 @@ begin
 
                 case demux_state is
                     when ds_idle =>
-                        if (tdm_bit_counter(2 downto 0) = "111") then
+                        if (to_integer(tdm_bit_counter(4 downto 0)) = SAMPLE_BITS - 1) then
                             if (write_active = '0') then
                             demux_state <= ds_write;
                             demux_pin <= 0;
@@ -357,11 +346,10 @@ begin
 
                     when ds_write =>
                         ram_wr_data <= tdm_shift(demux_pin);
-                        ram_wr_addr <= to_integer(
-                            media_clock_latch2 -- time index
-                            & (resize(tdm_bit_counter(tdm_bit_counter'length - 1 downto 5), TDM_CH_BITS) -- channel index within the pin
-                               + to_unsigned(demux_pin * TDM_CONFIG.tdm_channels, TDM_CH_BITS)) -- first channel of the pin
-                            & tdm_bit_counter(4 downto 3)); -- byte index
+                        ram_wr_addr <= sample_addr(
+                            media_clock_latch2, -- time index
+                            to_integer(tdm_bit_counter(tdm_bit_counter'length - 1 downto 5)) -- channel slot within the pin
+                            + demux_pin * TDM_CONFIG.tdm_channels); -- first channel of the pin
                         ram_wr_en <= '1';
 
                         if demux_pin = TDM_INPUTS - 1 then

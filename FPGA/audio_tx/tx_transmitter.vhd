@@ -24,9 +24,9 @@ entity tx_transmitter is
     src_mac_address : in std_logic_vector(47 downto 0);
     src_ip_address  : in std_logic_vector(31 downto 0);
     dst_ip_address  : in std_logic_vector(31 downto 0);
-    -- Unicast addressing from the stream config. dst_mac_address is only used
-    -- when dst_ip_address is not multicast (224.0.0.0/4 derives the group MAC
-    -- 01:00:5E:xx:xx:xx); dst_udp_port = 0 selects the default RTP port 5004.
+    -- Destination MAC and UDP port from the stream config, put into the packet
+    -- as they are: the host writes the group MAC of a multicast destination
+    -- (or the next-hop MAC of a unicast one) and the port.
     dst_mac_address : in std_logic_vector(47 downto 0) := (others => '0');
     dst_udp_port    : in std_logic_vector(15 downto 0) := (others => '0');
     tx_clk          : in std_logic;
@@ -40,8 +40,9 @@ entity tx_transmitter is
     channel_count_i                  : in std_logic_vector(7 downto 0)  := (others => '0');
     samples_per_packet_per_channel_i : in std_logic_vector(7 downto 0)  := (others => '0');
 
+    -- sample RAM of tx_sample_buffer: one whole sample per address
     sample_ram_read_addr_o : out std_logic_vector(15 downto 0) := (others => '0');
-    sample_ram_data_in_i   : in std_logic_vector(7 downto 0);
+    sample_ram_data_in_i   : in std_logic_vector(bytes_per_sample * 8 - 1 downto 0);
 
     -- max 8 channels per stream
     ch_ids_i : in std_logic_vector(63 downto 0) := (others => '0');
@@ -80,37 +81,29 @@ architecture Behavioral of tx_transmitter is
   -- calculations so the audio product only appears once.
   constant FRAME_OVERHEAD : integer := MAC_HEADER_LENGTH + IP_HEADER_LENGTH + UDP_HEADER_LENGTH + AUDIO_START_SIGNAL;
 
-  -- Two distinct strides (see tx_sample_buffer): the RAM stores 4-byte slots
-  -- (power of two -> address shifts), but the RTP wire payload stays L24 = 3
-  -- bytes per sample. SLOT_BYTES drives RAM addressing; WIRE_BYTES drives the
-  -- payload length and the per-sample byte iteration count.
-  constant SLOT_BYTES : integer := 4;
-  constant WIRE_BYTES : integer := bytes_per_sample; -- 3 (L24)
-  -- Must match tx_sample_buffer's AUDIO_BUFFER_LENGTH exactly. Single (non-doubled)
-  -- buffer: with a media-clock-derived write pointer the read window sits a fixed
-  -- samples_per_packet behind the write head, so the former x2 overrun headroom is
-  -- replaced by the deterministic media-clock phase (same as rx_ringbuffer).
-  constant AUDIO_BUFFER_LENGTH : integer := samples_per_channel_depth * global_channel_count * SLOT_BYTES;
+  -- The sample RAM (see tx_sample_buffer) holds one whole sample per word; the
+  -- RTP wire payload is L24 = 3 bytes per sample, so every word read is split
+  -- into WIRE_BYTES payload bytes, MSB first.
+  constant WIRE_BYTES  : integer := bytes_per_sample; -- 3 (L24)
+  constant SAMPLE_BITS : integer := bytes_per_sample * 8;
 
-  -- Geometry for deriving the read base directly from the packet's media-clock
-  -- timestamp (sample_counter), mirroring tx_sample_buffer's write base and
-  -- rx_ringbuffer's read pointer. depth, channel count and slot are all powers
-  -- of two, so AUDIO_BUFFER_LENGTH = 2**ADDR_BITS and an ADDR_BITS-wide unsigned
-  -- address wraps naturally (no modulo, no multiply, no if/subtract).
-  constant SAMPLE_STRIDE   : integer := global_channel_count * SLOT_BYTES;  -- ch * 4
-  constant SAMPLE_SHIFT    : integer := clog2(SAMPLE_STRIDE);               -- log2(ch*4)
-  constant ADDR_BITS       : integer := clog2(AUDIO_BUFFER_LENGTH);         -- log2(depth*ch*4)
-  constant SAMPLE_IDX_BITS : integer := ADDR_BITS - SAMPLE_SHIFT;           -- = clog2(depth)
+  -- Geometry of the sample RAM, must match tx_sample_buffer: an address is
+  -- {sample position, channel}. The sample position is the low SAMPLE_IDX_BITS
+  -- of the media clock value of the sample (the buffer depth is a power of
+  -- two), so the read position is taken straight from the packet's timestamp
+  -- and wraps on its own.
+  constant SAMPLE_IDX_BITS : integer := clog2(samples_per_channel_depth); -- bits of sample position
+  constant SAMPLE_SHIFT    : integer := clog2(global_channel_count);      -- bits of channel within address
 
   -- Read-side backoff: the read window [ts .. ts+spp) otherwise reaches up to the
   -- write head, whose newest row(s) may still be mid-write (the TDM frontend fills
-  -- a row across a whole 256-bclk frame). Stepping the READ BASE back by a couple
-  -- of samples keeps the whole window inside fully-written rows. This shifts only
-  -- the RAM read address, NOT packet_time_o -- the RTP timestamp on the wire is
-  -- unchanged, so AES67 playout timing is preserved; the cost is a constant few-
-  -- sample read latency. Pure unsigned subtraction on the media value before the
-  -- slice (no modulo/multiply; the slice + natural wrap handle the ring).
-  constant READ_BACKOFF_SAMPLES : integer := 0;
+  -- a row across a whole 256-bclk frame). Stepping the read position back by a
+  -- couple of samples keeps the whole window inside fully-written rows. This
+  -- shifts only the RAM read address, NOT packet_time_o -- the RTP timestamp on
+  -- the wire is unchanged; the cost is a constant few-sample read latency.
+  -- 1: a packet is started in the middle of the frame of its newest sample; one
+  -- sample back, every row of the window is complete before the packet starts.
+  constant READ_BACKOFF_SAMPLES : integer := 1;
 
   -- Frame-length signals: range-constrained so Quartus infers ~11-bit registers
   -- and adders/comparators instead of the default 32-bit integer width.
@@ -129,13 +122,6 @@ architecture Behavioral of tx_transmitter is
 
   signal SM_AssemblePacket : t_SM_AssemblePacket := s_A_Idle;
 
-  signal read_base : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0;
-
-  -- Effective L2/L4 destination of the packet being assembled (registered in
-  -- s_A_CalcValues, before the first header byte is written).
-  constant DEFAULT_RTP_PORT : std_logic_vector(15 downto 0) := x"138C"; -- 5004
-  signal eff_dst_mac  : std_logic_vector(47 downto 0) := (others => '0');
-  signal eff_dst_port : std_logic_vector(15 downto 0) := DEFAULT_RTP_PORT;
   -- Helper declarations
   function get_header_byte(
     idx                    : integer;
@@ -236,42 +222,50 @@ architecture Behavioral of tx_transmitter is
     end case;
   end function;
 
+  -- Adds one byte to a ones'-complement sum of 16-bit words: bytes come in
+  -- turns as the upper and the lower byte of a word and are added at once,
+  -- each at its place. An odd number of bytes needs no extra step this way
+  -- (the missing last lower byte counts as zero, as the checksum demands).
   procedure feed_checksum(
-    signal upper_byte  : inout std_logic_vector(7 downto 0);
     signal byte_phase  : inout std_logic;
     signal accumulator : inout unsigned(31 downto 0);
     constant data_byte : std_logic_vector(7 downto 0)
   ) is
-    variable word16 : unsigned(15 downto 0);
   begin
     if (byte_phase = '0') then
-      upper_byte <= data_byte;
-      byte_phase <= '1';
+      accumulator <= accumulator + resize(unsigned(data_byte) & x"00", accumulator'length);
     else
-      word16 := shift_left(resize(unsigned(upper_byte), 16), 8) + resize(unsigned(data_byte), 16);
-      accumulator <= accumulator + resize(word16, accumulator'length);
-      byte_phase  <= '0';
+      accumulator <= accumulator + resize(unsigned(data_byte), accumulator'length);
     end if;
+    byte_phase <= not byte_phase;
   end procedure;
 
-  -- Wrapped RAM address for one payload byte. The 4-byte slot stride (SLOT_BYTES)
-  -- and the ring wrap are handled by ADDR_BITS-wide unsigned arithmetic: because
-  -- AUDIO_BUFFER_LENGTH = 2**ADDR_BITS (depth/channels/slot are all powers of two),
-  -- the sum truncated to ADDR_BITS bits IS the modulo wrap -- no comparison, no
-  -- subtraction, no overflow guard. The result is always in [0, LENGTH-1].
-  function wrap_sample_addr(
-    base        : integer;
-    sample_base : integer;
-    ch_id       : integer;
-    byte_offset : integer
-  ) return integer is
-    variable addr_u : unsigned(ADDR_BITS - 1 downto 0);
+  -- Channel id (channel of the sample buffer) of channel idx of the stream
+  function stream_ch(ch_ids : std_logic_vector(63 downto 0); idx : unsigned(2 downto 0)) return std_logic_vector is
   begin
-    addr_u := to_unsigned(base, ADDR_BITS)
-            + to_unsigned(sample_base, ADDR_BITS)
-            + to_unsigned(ch_id * SLOT_BYTES, ADDR_BITS)
-            + to_unsigned(byte_offset, ADDR_BITS);
-    return to_integer(addr_u);
+    case to_integer(idx) is
+      when 0      => return ch_ids(63 downto 56);
+      when 1      => return ch_ids(55 downto 48);
+      when 2      => return ch_ids(47 downto 40);
+      when 3      => return ch_ids(39 downto 32);
+      when 4      => return ch_ids(31 downto 24);
+      when 5      => return ch_ids(23 downto 16);
+      when 6      => return ch_ids(15 downto 8);
+      when others => return ch_ids(7 downto 0);
+    end case;
+  end function;
+
+  -- RAM address {sample position, channel}: plain wiring, no adder
+  function sample_addr(row : unsigned; ch : std_logic_vector(7 downto 0)) return std_logic_vector is
+    variable addr : unsigned(15 downto 0);
+  begin
+    addr := shift_left(resize(row, 16), SAMPLE_SHIFT);
+    for i in 0 to SAMPLE_SHIFT - 1 loop
+      if (i < 8) then
+        addr(i) := ch(i);
+      end if;
+    end loop;
+    return std_logic_vector(addr);
   end function;
 
   function finalize_checksum(sum_in : unsigned(31 downto 0)) return std_logic_vector is
@@ -301,12 +295,10 @@ architecture Behavioral of tx_transmitter is
   signal s_SM_Ethernet          : t_SM_Ethernet                                                                          := s_Idle;
   signal frame_write_index      : integer range 0 to 1518                                                                := 0;
   signal ip_checksum_acc        : unsigned(31 downto 0)                                                                  := (others => '0');
-  signal ip_checksum_upper_byte : std_logic_vector(7 downto 0)                                                           := (others => '0');
   signal ip_checksum_byte_phase : std_logic                                                                              := '0';
   signal ip_checksum_value      : std_logic_vector(15 downto 0)                                                          := (others => '0');
 
   signal udp_checksum_acc        : unsigned(31 downto 0)         := (others => '0');
-  signal udp_checksum_upper_byte : std_logic_vector(7 downto 0)  := (others => '0');
   signal udp_checksum_byte_phase : std_logic                     := '0';
   signal udp_checksum_value      : std_logic_vector(15 downto 0) := (others => '0');
 
@@ -342,29 +334,28 @@ architecture Behavioral of tx_transmitter is
   signal start_i_sync1   : std_logic                                        := '0';
 
   -- ============================================================
-  -- Pipeline registers to break sample_ram_read_addr critical path
-  -- Original: ch_id mux + 2 multiplies + 3 adds (~10ns)
-  -- Solution: Split into 2 stages:
-  --   Stage 1: ch_id mux + sample_base computation → ch_id_reg, sample_base_addr
-  --   Stage 2: Final address add + wrap → raw_addr_reg
-  -- Total: 2 extra cycles latency (compensated by earlier pre-fetch)
+  -- Sample fetch
+  -- ------------------------------------------------------------
+  -- One RAM word is one sample and makes WIRE_BYTES payload bytes, so there
+  -- is one RAM read per sample. rd_row / rd_ch say which sample comes next;
+  -- its address is registered into sample_ram_read_addr_o on every clock and
+  -- the RAM output follows one clock later:
+  --
+  --   payload byte   | MSB of n | mid of n   | LSB of n      | MSB of n+1
+  --   rd_row / rd_ch | n -> n+1 |            |               | n+1 -> n+2
+  --   read address   | n        | n -> n+1   |               | n+1
+  --   RAM output     | n        |            | n -> n+1      | n+1
+  --
+  -- With the MSB the whole sample is taken from the RAM output (its two lower
+  -- bytes wait in sample_hold) and rd_row / rd_ch step on; the next sample is
+  -- at the RAM output exactly WIRE_BYTES = 3 clocks later. Before the payload
+  -- the position stands on the first sample for the whole header.
   -- ============================================================
-  signal ch_id_reg        : integer range 0 to 255                     := 0; -- Selected channel ID (Stage 1)
-  signal sample_base_addr : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0; -- sample_index * stride
-  signal byte_offset_reg  : integer range 0 to 2                       := 0; -- byte offset within sample
-  signal raw_addr_reg     : integer range 0 to AUDIO_BUFFER_LENGTH - 1 := 0; -- Final address (Stage 2)
-
-  -- Look-ahead counters for address pipeline (compute NEXT values one cycle early)
-  signal next_channel_counter : integer range 0 to 7                             := 0;
-  signal next_byte_counter    : integer range 0 to 2                             := 0;
-  signal next_sample_index    : integer range 0 to samples_per_channel_depth - 1 := 0;
-
-  -- Per-sample slot stride. sample_base_addr = sample_index * SAMPLE_STRIDE used
-  -- to need a runtime multiply; instead next_sample_base accumulates this
-  -- constant stride as next_sample_index increments, turning the multiplier into
-  -- a constant-increment adder (saves LEs on the DSP-poor Cyclone 10LP).
-  -- (SAMPLE_STRIDE is declared with the read-base geometry constants above.)
-  signal   next_sample_base : integer range 0 to AUDIO_BUFFER_LENGTH - 1       := 0;
+  signal rd_row      : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0'); -- sample position in the RAM
+  signal rd_ch       : unsigned(2 downto 0)                   := (others => '0'); -- channel within the stream
+  signal rd_last_ch  : unsigned(2 downto 0)                   := (others => '0'); -- channel count - 1
+  signal byte_phase  : integer range 0 to WIRE_BYTES - 1      := 0;               -- payload byte within the sample
+  signal sample_hold : std_logic_vector(SAMPLE_BITS - 9 downto 0) := (others => '0');
 
   signal tx_ack       : std_logic := '0';
   signal tx_ack_sync1 : std_logic := '0';
@@ -387,13 +378,16 @@ architecture Behavioral of tx_transmitter is
   signal csum_sel : integer range 0 to 4         := 0; -- 0=RAM, 1=IPhi 2=IPlo 3=UDPhi 4=UDPlo
 begin
 
-  -- The read base is sliced out of the media-clock timestamp (sample_counter):
-  -- read_base = sample_counter(SAMPLE_IDX_BITS-1:0) << SAMPLE_SHIFT. That low-bit
-  -- slice only maps to the right RAM row when the buffer depth is a power of two
-  -- (so AUDIO_BUFFER_LENGTH = 2**ADDR_BITS and addresses wrap naturally). Fail
-  -- synthesis loudly otherwise.
+  -- The read position is the low SAMPLE_IDX_BITS of the media-clock timestamp
+  -- (sample_counter). That slice only maps to the right RAM row when the
+  -- buffer depth is a power of two. Fail synthesis loudly otherwise.
   assert 2 ** clog2(samples_per_channel_depth) = samples_per_channel_depth
     report "tx_transmitter: samples_per_channel_depth must be a power of two"
+    severity failure;
+
+  -- The sample fetch needs three clocks from one sample to the next.
+  assert bytes_per_sample >= 3
+    report "tx_transmitter: bytes_per_sample must be at least 3"
     severity failure;
 
   -- Packet RAM Port A (sys_clk): write-only during assembly.
@@ -415,12 +409,11 @@ begin
     if rising_edge(sys_clk) then
       if (csum_arm = '1') then
         ip_checksum_acc        <= (others => '0');
-        ip_checksum_upper_byte <= (others => '0');
         ip_checksum_byte_phase <= '0';
       elsif (packet_wr_en = '1'
              and packet_wr_addr >= IP_HDR_FIRST
              and packet_wr_addr <= IP_HDR_LAST) then
-        feed_checksum(ip_checksum_upper_byte, ip_checksum_byte_phase, ip_checksum_acc, packet_wr_data);
+        feed_checksum(ip_checksum_byte_phase, ip_checksum_acc, packet_wr_data);
       end if;
     end if;
   end process ip_checksum_proc;
@@ -433,10 +426,9 @@ begin
     if rising_edge(sys_clk) then
       if (csum_arm = '1') then
         udp_checksum_acc        <= udp_pseudo_seed;
-        udp_checksum_upper_byte <= (others => '0');
         udp_checksum_byte_phase <= '0';
       elsif (packet_wr_en = '1' and packet_wr_addr >= UDP_FIRST) then
-        feed_checksum(udp_checksum_upper_byte, udp_checksum_byte_phase, udp_checksum_acc, packet_wr_data);
+        feed_checksum(udp_checksum_byte_phase, udp_checksum_acc, packet_wr_data);
       end if;
     end if;
   end process udp_checksum_proc;
@@ -509,8 +501,8 @@ begin
     -- Bound covers the worst-case 8-bit CSR inputs so a pathological value can
     -- never trip a range error; real values are far smaller.
     variable audio_len   : integer range 0 to 255 * 255 * WIRE_BYTES;
-    -- Media value backed off by READ_BACKOFF_SAMPLES, before slicing the row index
-    -- (VHDL can't slice a parenthesised expression directly, hence this variable).
+    -- Media value of the first sample to read (VHDL can't slice a parenthesised
+    -- expression directly, hence this variable).
     variable v_read_media : unsigned(31 downto 0);
   begin
     if rising_edge(sys_clk) then
@@ -522,6 +514,10 @@ begin
 
       tx_ack_sync1 <= tx_ack;
       tx_ack_sync2 <= tx_ack_sync1;
+
+      -- Read address of the sample rd_row / rd_ch stand on (see "Sample fetch")
+      sample_ram_read_addr_o <= sample_addr(rd_row, stream_ch(ch_ids_i, rd_ch));
+
       case SM_AssemblePacket is
         when s_A_Idle =>
           if (start_i_sync1 = '1') then
@@ -530,8 +526,7 @@ begin
             audio_samples_x_channels <= to_integer(unsigned(samples_per_packet_per_channel_i)) * to_integer(unsigned(channel_count_i));
           end if;
           -- Pipeline Stage 2: multiply by WIRE_BYTES (L24=3) and compute final
-          -- lengths. The payload is on the wire, so it uses WIRE_BYTES, not the
-          -- 4-byte RAM slot stride.
+          -- lengths (WIRE_BYTES payload bytes per sample).
         when s_A_CalcAudioLen =>
           -- Single L24 payload product; the rest are constant offsets.
           audio_len := audio_samples_x_channels * WIRE_BYTES;
@@ -545,36 +540,19 @@ begin
             + resize(unsigned(dst_ip_address(15 downto 0)), 32);
           SM_AssemblePacket     <= s_A_CalcValues;
         when s_A_CalcValues =>
-          -- Derive the RAM read base directly from the packet's media-clock
-          -- timestamp (sample_counter), which the router set to the OLDEST sample
-          -- in the packet. This is the SAME formula tx_sample_buffer uses for its
-          -- write base -- low SAMPLE_IDX_BITS of the media value << SAMPLE_SHIFT --
-          -- so read and write index the identical RAM row. No separate start-addr
-          -- port, no modulo/multiply (depth is a power of two): the low bits are
-          -- the row index, the shift is the byte stride.
-          -- READ_BACKOFF_SAMPLES is subtracted from the media value FIRST (full
-          -- 32-bit unsigned, wraps cleanly), so the whole read window sits behind
-          -- the write head. Only the read address moves; the RTP timestamp
-          -- (sample_counter, emitted in the header) is untouched.
+          -- First sample to read: the row of the packet's media-clock timestamp
+          -- (sample_counter, which the router set to the OLDEST sample in the
+          -- packet), READ_BACKOFF_SAMPLES back. tx_sample_buffer stores a sample
+          -- under the low SAMPLE_IDX_BITS of its media value, so the same slice
+          -- is the row to read. Only the read position is backed off; the RTP
+          -- timestamp (sample_counter, emitted in the header) is untouched.
           v_read_media := unsigned(sample_counter) - to_unsigned(READ_BACKOFF_SAMPLES, 32);
-          read_base <= to_integer(
-              v_read_media(SAMPLE_IDX_BITS - 1 downto 0) & to_unsigned(0, SAMPLE_SHIFT));
+          rd_row       <= v_read_media(SAMPLE_IDX_BITS - 1 downto 0);
+          rd_ch        <= (others => '0');
+          rd_last_ch   <= unsigned(channel_count_i(2 downto 0)) - 1; -- 1..8 channels
+          byte_phase   <= 0;
 
           frame_write_index <= 0;
-
-          -- Destination MAC: a multicast group address maps straight onto its
-          -- Ethernet group MAC (RFC 1112); a unicast destination needs the
-          -- next-hop MAC the host resolved and stored in the stream config.
-          if (dst_ip_address(31 downto 28) = "1110") then
-            eff_dst_mac <= x"01005E" & '0' & dst_ip_address(22 downto 0);
-          else
-            eff_dst_mac <= dst_mac_address;
-          end if;
-          if (dst_udp_port = x"0000") then
-            eff_dst_port <= DEFAULT_RTP_PORT;
-          else
-            eff_dst_port <= dst_udp_port;
-          end if;
 
           -- Seed the UDP accumulator with the UDP/IPv4 pseudo-header sum. The
           -- dedicated udp_checksum_proc loads this on the next edge (csum_arm)
@@ -593,106 +571,40 @@ begin
 
           packet_wr_en   <= '1';
           packet_wr_addr <= frame_write_index;
+
           if (frame_write_index < PACKET_HEADER_LENGTH) then
 
-            header_data := get_header_byte(frame_write_index, eff_dst_mac, eff_dst_port, src_mac_address, src_ip_address,
+            header_data := get_header_byte(frame_write_index, dst_mac_address, dst_udp_port, src_mac_address, src_ip_address,
               dst_ip_address, sequence_id_in, sample_counter, samples_per_packet_per_channel_i,
               channel_count_i, ssrc_i, std_logic_vector(to_unsigned(IP_HEADER_LENGTH + UDP_HEADER_LENGTH + UDP_PAYLOAD_LENGTH, 16)),
               std_logic_vector(to_unsigned(UDP_HEADER_LENGTH + UDP_PAYLOAD_LENGTH, 16)));
 
             packet_wr_data <= header_data;
-
-            -- ===== ADDRESS PIPELINE PRE-FETCH (4 stages to account for pipeline latency) =====
-            -- Need 4 pre-fetch cycles: Stage 1 (ch_id/base), Stage 2 (addr compute),
-            -- Stage 3 (addr output to RAM port), Stage 4 (RAM registered read)
-            if (frame_write_index = PACKET_HEADER_LENGTH - 4) then
-              -- Pipeline Stage 1 setup: Initialize for first byte (MSB of ch0, sample 0)
-              ch_id_reg        <= to_integer(unsigned(ch_ids_i(63 downto 56)));
-              sample_base_addr <= 0; -- sample_index=0, so base=0
-              byte_offset_reg  <= 0; -- MSB first @ slot offset 0 (linear layout)
-            end if;
-            if (frame_write_index = PACKET_HEADER_LENGTH - 3) then
-              -- Pipeline Stage 2: Compute address for first byte
-              raw_addr_reg <= wrap_sample_addr(read_base, sample_base_addr, ch_id_reg, byte_offset_reg);
-              -- Setup Stage 1 for second byte
-              ch_id_reg        <= to_integer(unsigned(ch_ids_i(63 downto 56)));
-              sample_base_addr <= 0;
-              byte_offset_reg  <= 1; -- middle byte @ +1
-            end if;
-            if (frame_write_index = PACKET_HEADER_LENGTH - 2) then
-              -- Stage 3: Output first address to RAM
-              sample_ram_read_addr_o <= std_logic_vector(to_unsigned(raw_addr_reg, 16));
-              -- Pipeline Stage 2: Compute address for second byte
-              raw_addr_reg <= wrap_sample_addr(read_base, sample_base_addr, ch_id_reg, byte_offset_reg);
-              -- Setup Stage 1 for third byte
-              ch_id_reg        <= to_integer(unsigned(ch_ids_i(63 downto 56)));
-              sample_base_addr <= 0;
-              byte_offset_reg  <= 2; -- LSB byte @ +2
-            end if;
-            if (frame_write_index = PACKET_HEADER_LENGTH - 1) then
-              -- Stage 4: RAM is now reading first byte; output second address
-              sample_ram_read_addr_o <= std_logic_vector(to_unsigned(raw_addr_reg, 16));
-              -- Pipeline Stage 2: Compute address for third byte (ch0 LSB)
-              raw_addr_reg <= wrap_sample_addr(read_base, sample_base_addr, ch_id_reg, byte_offset_reg);
-              -- Setup Stage 1 for fourth byte (ch1 MSB)
-              ch_id_reg        <= to_integer(unsigned(ch_ids_i(55 downto 48)));
-              sample_base_addr <= 0;
-              byte_offset_reg  <= 0; -- MSB @ offset 0 (next channel)
-              -- next_* at HEADER-1 feeds Stage 1 at HEADER, result appears at PI=4 (ch1 MID)
-              next_byte_counter    <= 1;
-              next_channel_counter <= 1;
-              next_sample_index    <= 0;
-              next_sample_base     <= 0; -- sample 0 -> base 0; accumulates +SAMPLE_STRIDE per sample
-            end if;
           else
-            -- ===== PIPELINED AUDIO PAYLOAD ASSEMBLY =====
-            -- Pipeline: counter → ch_id_reg+base (Stage 1) → raw_addr_reg (Stage 2) → output
-            -- Each cycle: output data from 2 cycles ago, compute address for 2 cycles ahead
+            -- Payload (see "Sample fetch"): with the first byte of a sample the
+            -- RAM output holds the whole sample. Its MSB is this cycle's byte,
+            -- the rest is kept and shifted out MSB first.
+            if (byte_phase = 0) then
+              packet_wr_data <= sample_ram_data_in_i(SAMPLE_BITS - 1 downto SAMPLE_BITS - 8);
+              sample_hold    <= sample_ram_data_in_i(SAMPLE_BITS - 9 downto 0);
 
-            packet_wr_data <= sample_ram_data_in_i;
-
-            -- Stage 2 OUTPUT: Address computed last cycle
-            sample_ram_read_addr_o <= std_logic_vector(to_unsigned(raw_addr_reg, 16));
-
-            -- Stage 2 COMPUTE: Use registered ch_id and base from Stage 1
-            raw_addr_reg <= wrap_sample_addr(read_base, sample_base_addr, ch_id_reg, byte_offset_reg);
-
-            -- Stage 1: Compute ch_id and base for look-ahead counters
-            case next_channel_counter is
-              when 0      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(63 downto 56)));
-              when 1      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(55 downto 48)));
-              when 2      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(47 downto 40)));
-              when 3      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(39 downto 32)));
-              when 4      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(31 downto 24)));
-              when 5      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(23 downto 16)));
-              when 6      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(15 downto 8)));
-              when 7      => ch_id_reg      <= to_integer(unsigned(ch_ids_i(7 downto 0)));
-              when others => ch_id_reg <= 0;
-            end case;
-            -- sample_base = sample_index * SAMPLE_STRIDE, tracked by the
-            -- next_sample_base accumulator instead of a runtime multiply.
-            sample_base_addr <= next_sample_base;
-            -- Linear slot layout: byte 0=MSB@+0, 1=mid@+1, 2=LSB@+2.
-            byte_offset_reg <= next_byte_counter;
-
-            -- Advance look-ahead counters
-            if (next_byte_counter < bytes_per_sample - 1) then
-              next_byte_counter <= next_byte_counter + 1;
-            else
-              next_byte_counter <= 0;
-              if (next_channel_counter < to_integer(unsigned(channel_count_i)) - 1) then
-                next_channel_counter <= next_channel_counter + 1;
+              -- on to the next sample: next channel, after the last channel
+              -- the next sample position
+              if (rd_ch = rd_last_ch) then
+                rd_ch  <= (others => '0');
+                rd_row <= rd_row + 1;
               else
-                next_channel_counter <= 0;
-                if (next_sample_index < to_integer(unsigned(samples_per_packet_per_channel_i)) - 1) then
-                  next_sample_index <= next_sample_index + 1;
-                  -- Constant-increment adder mirrors next_sample_index * SAMPLE_STRIDE.
-                  next_sample_base <= next_sample_base + SAMPLE_STRIDE;
-                else
-                  next_sample_index <= 0;
-                  next_sample_base  <= 0;
-                end if;
+                rd_ch <= rd_ch + 1;
               end if;
+            else
+              packet_wr_data <= sample_hold(SAMPLE_BITS - 9 downto SAMPLE_BITS - 16);
+              sample_hold    <= sample_hold(SAMPLE_BITS - 17 downto 0) & x"00";
+            end if;
+
+            if (byte_phase = WIRE_BYTES - 1) then
+              byte_phase <= 0;
+            else
+              byte_phase <= byte_phase + 1;
             end if;
 
           end if;

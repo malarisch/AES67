@@ -33,9 +33,8 @@ entity tx_router is
         -- SSRC for RTP header
         ssrc_o                          : out std_logic_vector(31 downto 0) := (others => '0');
 
-        -- Unicast addressing (see config ram layout). Raw config values: the
-        -- transmitter ignores dst_mac_o for multicast destination IPs and
-        -- treats dst_port_o = 0 as the default RTP port.
+        -- Destination MAC and UDP port (see config ram layout), raw config
+        -- values that the transmitter puts into the packet as they are.
         dst_mac_o                       : out std_logic_vector(47 downto 0) := (others => '0');
         dst_port_o                      : out std_logic_vector(15 downto 0) := (others => '0');
 
@@ -89,12 +88,11 @@ architecture Behavioral of tx_router is
     -- 0x07-0x0E  channel ids (max 8)
     -- 0x0F       reserved
     -- 0x10-0x13  SSRC (4 bytes, big-endian)
-    -- 0x14-0x19  destination MAC (6 bytes, first octet on the wire first).
-    --            Only used for a unicast destination IP: the host resolves the
-    --            next hop (ARP / gateway) and writes its MAC here. For a
-    --            multicast IP (224.0.0.0/4) the transmitter derives
-    --            01:00:5E:xx:xx:xx itself and ignores these bytes.
-    -- 0x1A-0x1B  destination UDP port (big-endian); 0 = default 5004
+    -- 0x14-0x19  destination MAC (6 bytes, first octet on the wire first),
+    --            sent as written. The host writes the group MAC
+    --            01:00:5E + low 23 bits of a multicast destination IP, or the
+    --            MAC of the next hop (ARP / gateway) of a unicast one.
+    -- 0x1A-0x1B  destination UDP port (big-endian), sent as written (RTP: 5004)
     -- 0x1C-0x1F  reserved
     
     -- Block RAM for configuration storage (True Dual Port)
@@ -135,7 +133,10 @@ architecture Behavioral of tx_router is
 
     signal due_pending : std_logic_vector(0 to 2**STREAM_IDX_BITS - 1) := (others => '0');
 
-    signal start_media_lat : unsigned(31 downto 0) := (others => '0');
+    -- Media clock as of the last sample edge: taken in the same clock in which
+    -- sample_count steps, so the two always belong together.
+    signal media_lat : unsigned(31 downto 0) := (others => '0');
+    signal packet_time : unsigned(31 downto 0) := (others => '0');
     signal start_media_ofs : unsigned(8 downto 0) := (others => '0');
 
     -- Extended state machine with sequential RAM read states
@@ -230,6 +231,7 @@ begin
             fifo_wr_ptr <= (others => '0');
             sample_ready_sync <= '0';
             due_pending <= (others => '0');
+            media_lat <= (others => '0');
         elsif rising_edge(sys_clk_i) then
             sample_ready_sync <= sample_ready_i;
             v_queued := false;
@@ -245,6 +247,7 @@ begin
             -- Falling edge of sample_ready (= 50%-duty LR clock), where the media
             -- clock is stable. Per-stream sample counting / packet-due detection.
             if sample_ready_i = '0' and sample_ready_sync = '1' then
+                media_lat <= unsigned(packet_time_i);
                 for i in 0 to max_streams -1 loop
 
                     -- threshold_shadow already holds (spp - 1); > 3 keeps the
@@ -263,6 +266,8 @@ begin
 
         end if;
     end process;
+
+    packet_time_o <= std_logic_vector(packet_time);
 
     -- ==========================================================================
     -- CDC synchronizer for tx_en_i
@@ -296,7 +301,7 @@ begin
             ip_addr_o <= (others => '0');
             channel_count_o <= (others => '0');
             samples_per_packet_per_channel_o <= (others => '0');
-            packet_time_o <= (others => '0');
+            packet_time <= (others => '0');
             ch_ids_o <= (others => '0');
             ssrc_o <= (others => '0');
             dst_mac_o <= (others => '0');
@@ -322,16 +327,19 @@ begin
                 -- (base + N) with a distinct constant adder in each state. Only
                 -- LOAD_CH7 jumps by two to skip the reserved byte (offset 0x0F).
                 when LOAD_IP1 =>
-                    -- Reconstruct the media clock value at the instant this stream's
-                    -- packet became due (= the OLDEST sample in the packet). This is
-                    -- the RTP timestamp AND the read pointer in one: the transmitter
-                    -- derives its RAM read base from packet_time_o directly. Self-
-                    -- corrects for queue latency: while the packet waits in the queue,
-                    -- sample_count and packet_time_i grow by the same sample count, so
-                    -- the difference stays pinned to the packet's oldest sample.
+                    -- Media clock value at the instant this stream's packet became
+                    -- due (= the OLDEST sample in the packet). This is the RTP
+                    -- timestamp AND the read pointer in one: the transmitter derives
+                    -- its RAM read base from packet_time_o directly. However long the
+                    -- packet waited in the queue, media_lat and sample_count have
+                    -- grown by the same number of samples since, so the difference
+                    -- stays pinned to the packet's oldest sample. That only holds
+                    -- for media_lat: the live media clock steps half a sample period
+                    -- before sample_count does, and a packet taken out of the queue
+                    -- in that half would be stamped one sample late.
                     -- Both operands are taken in this one clock (a consistent
                     -- snapshot), the subtraction follows in LOAD_IP2.
-                    start_media_lat <= unsigned(packet_time_i);
+                    packet_time <= media_lat;
                     start_media_ofs <= resize(sample_count(to_integer(current_stream)), 9)
                         + resize(threshold_shadow(to_integer(current_stream)), 9);
 
@@ -340,7 +348,7 @@ begin
                     tx_state <= LOAD_IP2;
 
                 when LOAD_IP2 =>
-                    packet_time_o <= std_logic_vector(start_media_lat - start_media_ofs);
+                    packet_time <= packet_time - start_media_ofs;
                     ip_addr_o(31 downto 24) <= ram_rd_data;  -- IP byte 1
                     ram_rd_addr <= ram_rd_addr + 1;
                     tx_state <= LOAD_IP3;
@@ -472,7 +480,7 @@ begin
                 when ASSERT_START =>
                     dst_port_o(7 downto 0) <= ram_rd_data;
                     -- Commit all latched values to outputs. The read pointer is
-                    -- carried by packet_time_o (set in LOAD_IP1); the transmitter
+                    -- carried by packet_time_o (complete after LOAD_IP2); the transmitter
                     -- derives the RAM read base from it -- no separate address port.
                     audio_packet_tx_start_o <= '1';
                     tx_state <= WAIT_TX_EN_HIGH;

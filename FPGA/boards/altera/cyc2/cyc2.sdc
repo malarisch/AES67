@@ -123,6 +123,14 @@ set_false_path -from [get_registers {*litex_eth_buffer_bridge_inst|rx_overflow_r
 
 # TX buffer length crossing litex_sys_clk -> mac_tx
 set_false_path -from [get_registers {*eth_buf_tx_len*storage*}]
+set_false_path -to   [get_registers {*litex_eth_buffer_bridge_inst|tx_req_meta}]
+
+set_false_path -to   [get_registers {*b2v_tx_transmitter|tx_frame_start_sync1}]
+set_false_path -to   [get_registers {*b2v_tx_transmitter|tx_ack_sync1}]
+set_false_path -from [get_registers {*b2v_tx_transmitter|PACKET_LENGTH[*]}]      -to [get_clocks {txclk_i}]
+set_false_path -from [get_registers {*b2v_tx_transmitter|UDP_PAYLOAD_LENGTH[*]}] -to [get_clocks {txclk_i}]
+set_false_path -from [get_registers {*b2v_tx_transmitter|ip_checksum_value[*]}]  -to [get_clocks {txclk_i}]
+set_false_path -from [get_registers {*b2v_tx_transmitter|udp_checksum_value[*]}] -to [get_clocks {txclk_i}]
 
 
 #**************************************************************

@@ -369,8 +369,15 @@ uint32_t eth_litex_read_ptp_offset(const struct device *dev);
  */
 uint32_t eth_litex_read_status(const struct device *dev);
 
+/** Destination UDP port of every TX stream (AES67 default RTP port). */
+#define AES67_TX_RTP_PORT 5004
+
 /**
  * @brief Write TX stream configuration to the stream config RAM.
+ *
+ * Also writes the destination MAC (Ethernet group MAC of a multicast
+ * dst_ip) and the destination UDP port AES67_TX_RTP_PORT; the FPGA sends
+ * both exactly as stored.
  *
  * @param dev              Device pointer.
  * @param stream_id        Stream index (0..31; the HAL checks it against

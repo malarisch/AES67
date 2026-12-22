@@ -55,7 +55,7 @@ SIGNAL	ch_ids :  STD_LOGIC_VECTOR(63 DOWNTO 0);
 SIGNAL	channel_count :  STD_LOGIC_VECTOR(7 DOWNTO 0);
 SIGNAL	packet_time :  STD_LOGIC_VECTOR(31 DOWNTO 0);
 SIGNAL	sample_ram_read_addr :  STD_LOGIC_VECTOR(15 DOWNTO 0);
-SIGNAL	sample_ram_read_data :  STD_LOGIC_VECTOR(7 DOWNTO 0);
+SIGNAL	sample_ram_read_data :  STD_LOGIC_VECTOR(bytes_per_sample * 8 - 1 DOWNTO 0);
 SIGNAL	sample_ready :  STD_LOGIC;
 SIGNAL	samples_per_packet_per_ch :  STD_LOGIC_VECTOR(7 DOWNTO 0);
 SIGNAL	ssrc :  STD_LOGIC_VECTOR(31 DOWNTO 0);

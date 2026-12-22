@@ -8,7 +8,7 @@
 //! The byte layout mirrors the on-target firmware
 //! (`soc_firmware/app/drivers/eth_litex/eth_litex.c`):
 //!
-//! TX stream (20 bytes):
+//! TX stream (28 bytes):
 //! ```text
 //!   0      stream_id (0..7)
 //!   1..4   destination IP (a.b.c.d)
@@ -17,7 +17,12 @@
 //!   7..14  channel IDs (up to 8)
 //!   15     reserved
 //!   16..19 SSRC (big-endian)
+//!   20..25 destination MAC (first octet on the wire first)
+//!   26..27 destination UDP port (big-endian)
 //! ```
+//!
+//! The gateware puts the destination MAC and UDP port into the packet exactly
+//! as written here; it derives neither of them from the destination IP.
 //!
 //! RX stream (17 bytes):
 //! ```text
@@ -51,6 +56,14 @@ pub const MAX_CHANNELS: usize = 8;
 
 /// Bytes per stream slot in either config RAM (`stream_id * SLOT_BYTES`).
 const SLOT_BYTES: usize = 32;
+
+/// Destination UDP port of every transmit stream (AES67 default RTP port).
+const TX_RTP_PORT: u16 = 5004;
+
+/// Offset of `samples per packet` in a TX slot. Writing it switches the
+/// stream on (>= 5) or off (0), so it is written first as 0 and last as its
+/// value: the gateware never sends from a half-written slot.
+const TX_OFF_SPP: usize = 6;
 
 /// A transmit (sender) audio stream.
 #[derive(Debug, Clone)]
@@ -96,8 +109,8 @@ pub struct RxStream {
 }
 
 impl TxStream {
-    /// Encode to the 20-byte RAM image, validating ranges.
-    fn encode(&self) -> Result<[u8; 20], ConfigError> {
+    /// Encode to the 28-byte RAM image, validating ranges.
+    fn encode(&self) -> Result<[u8; 28], ConfigError> {
         if self.id >= MAX_STREAMS {
             return Err(ConfigError::Unsupported(format!(
                 "tx stream id {} out of range (0..{})",
@@ -117,7 +130,7 @@ impl TxStream {
             .filter(|&c| c != 0)
             .unwrap_or(self.ch_ids.len() as u8);
 
-        let mut buf = [0u8; 20];
+        let mut buf = [0u8; 28];
         buf[0] = self.id;
         buf[1..5].copy_from_slice(&self.dst_ip.octets());
         buf[5] = channels;
@@ -127,6 +140,15 @@ impl TxStream {
         }
         // byte 15 reserved
         buf[16..20].copy_from_slice(&self.ssrc.to_be_bytes());
+        // Destination MAC: a multicast group maps onto its Ethernet group MAC
+        // 01:00:5E + low 23 bits of the IP (RFC 1112). A unicast destination
+        // would need the resolved next-hop MAC, which is not supported: the
+        // MAC stays 00:00:00:00:00:00.
+        if self.dst_ip.is_multicast() {
+            let ip = self.dst_ip.octets();
+            buf[20..26].copy_from_slice(&[0x01, 0x00, 0x5e, ip[1] & 0x7f, ip[2], ip[3]]);
+        }
+        buf[26..28].copy_from_slice(&TX_RTP_PORT.to_be_bytes());
         Ok(buf)
     }
 }
@@ -189,16 +211,24 @@ impl<T: Transport> Aes67Streams for Device<T> {
     fn write_tx_stream(&mut self, stream: &TxStream) -> Result<(), ConfigError> {
         let buf = stream.encode()?;
         check_slot_implemented(self, "tx", stream.id)?;
-        write_stream_ram(self, REGION_TX, stream.id, &buf)
+        // stream off, everything else, stream on (see TX_OFF_SPP)
+        write_stream_ram(self, REGION_TX, stream.id, TX_OFF_SPP, &[0])?;
+        write_stream_ram(self, REGION_TX, stream.id, 0, &buf[..TX_OFF_SPP])?;
+        write_stream_ram(self, REGION_TX, stream.id, TX_OFF_SPP + 1, &buf[TX_OFF_SPP + 1..])?;
+        write_stream_ram(self, REGION_TX, stream.id, TX_OFF_SPP, &buf[TX_OFF_SPP..=TX_OFF_SPP])
     }
 
     fn write_rx_stream(&mut self, stream: &RxStream) -> Result<(), ConfigError> {
         let buf = stream.encode()?;
         check_slot_implemented(self, "rx", stream.id)?;
-        write_stream_ram(self, REGION_RX, stream.id, &buf)
+        write_stream_ram(self, REGION_RX, stream.id, 0, &buf)
     }
 
     fn clear_tx_stream(&mut self, id: u8) -> Result<(), ConfigError> {
+        // stream off first (see TX_OFF_SPP), then the rest of the slot
+        if id < MAX_STREAMS {
+            write_stream_ram(self, REGION_TX, id, TX_OFF_SPP, &[0])?;
+        }
         clear_stream_ram(self, REGION_TX, id)
     }
 
@@ -244,15 +274,17 @@ fn clear_stream_ram<T: Transport>(
             MAX_STREAMS - 1
         )));
     }
-    write_stream_ram(dev, region, stream_id, &[0u8; SLOT_BYTES])
+    write_stream_ram(dev, region, stream_id, 0, &[0u8; SLOT_BYTES])
 }
 
-/// Write `buf` into a stream config RAM at slot `stream_id`: one byte per 32-bit
-/// word, RAM address `stream_id*32 + i`, byte address `base + (ram_addr << 2)`.
+/// Write `buf` into a stream config RAM at slot `stream_id`, from byte `offset`
+/// of the slot on: one byte per 32-bit word, RAM address
+/// `stream_id*32 + offset + i`, byte address `base + (ram_addr << 2)`.
 fn write_stream_ram<T: Transport>(
     dev: &mut Device<T>,
     region: &str,
     stream_id: u8,
+    offset: usize,
     buf: &[u8],
 ) -> Result<(), ConfigError> {
     let (base, size) = dev.map().region(region).ok_or_else(|| {
@@ -261,7 +293,7 @@ fn write_stream_ram<T: Transport>(
              (need the aes67_bridge map with stream config RAMs)"
         ))
     })?;
-    let base_addr = stream_id as u32 * 32;
+    let base_addr = stream_id as u32 * 32 + offset as u32;
     // Older gateware maps only 8 slots (256 words); never poke past the region.
     if (base_addr + buf.len() as u32) << 2 > size {
         return Err(ConfigError::Unsupported(format!(
@@ -298,6 +330,24 @@ mod tests {
         assert_eq!(b[6], 48);
         assert_eq!(&b[7..9], &[0, 1]);
         assert_eq!(&b[16..20], &[0x12, 0x34, 0x56, 0x78]);
+        assert_eq!(&b[20..26], &[0x01, 0x00, 0x5e, 69, 1, 2]); // group MAC of 239.69.1.2
+        assert_eq!(&b[26..28], &[0x13, 0x8c]); // 5004 big-endian
+    }
+
+    #[test]
+    fn tx_group_mac_uses_low_23_bits_of_ip() {
+        let mut s = TxStream {
+            id: 0,
+            dst_ip: Ipv4Addr::new(239, 197, 1, 2),
+            channels: None,
+            samples_per_packet: 48,
+            ch_ids: vec![0],
+            ssrc: 0,
+            name: None,
+        };
+        assert_eq!(&s.encode().unwrap()[20..26], &[0x01, 0x00, 0x5e, 69, 1, 2]);
+        s.dst_ip = Ipv4Addr::new(192, 168, 1, 2); // unicast: no MAC
+        assert_eq!(&s.encode().unwrap()[20..26], &[0; 6]);
     }
 
     #[test]
@@ -346,6 +396,57 @@ mod tests {
         fn poke(&mut self, addr: u32, value: u32) -> Result<(), aes67_transport::TransportError> {
             self.0.insert(addr, value);
             Ok(())
+        }
+    }
+
+    /// Records every poke in order.
+    #[derive(Default)]
+    struct LogTransport(std::sync::Arc<std::sync::Mutex<Vec<(u32, u32)>>>);
+    impl aes67_transport::Transport for LogTransport {
+        fn peek(&mut self, _addr: u32) -> Result<u32, aes67_transport::TransportError> {
+            Ok(0)
+        }
+        fn poke(&mut self, addr: u32, value: u32) -> Result<(), aes67_transport::TransportError> {
+            self.0.lock().unwrap().push((addr, value));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn tx_write_switches_the_stream_on_last() {
+        use crate::device::Device;
+
+        let map = crate::csr::CsrMap::from_csv(
+            "csr_register,aes67_csr_scratch,0x0,1,rw\n\
+             memory_region,tx_stream_cfg,0x1000,4096,linker\n",
+        )
+        .unwrap();
+        let log = std::sync::Arc::default();
+        let mut dev = Device::new(LogTransport(std::sync::Arc::clone(&log)), map);
+        let stream = TxStream {
+            id: 2,
+            dst_ip: Ipv4Addr::new(239, 69, 1, 1),
+            channels: Some(2),
+            samples_per_packet: 48,
+            ch_ids: vec![0, 1],
+            ssrc: 0xdead_beef,
+            name: None,
+        };
+        dev.write_tx_stream(&stream).unwrap();
+
+        // samples per packet (the "stream on" byte): 0 first, its value last
+        let spp_addr = 0x1000 + ((2 * 32 + TX_OFF_SPP as u32) << 2);
+        let pokes = log.lock().unwrap().clone();
+        assert_eq!(pokes.first(), Some(&(spp_addr, 0)));
+        assert_eq!(pokes.last(), Some(&(spp_addr, 48)));
+        assert_eq!(pokes.iter().filter(|p| p.0 == spp_addr).count(), 2);
+
+        // and the slot ends up holding the encoded image
+        let image = stream.encode().unwrap();
+        for (i, &b) in image.iter().enumerate() {
+            let addr = 0x1000 + ((2 * 32 + i as u32) << 2);
+            let last = pokes.iter().rev().find(|p| p.0 == addr).unwrap();
+            assert_eq!(last.1, b as u32, "byte {i}");
         }
     }
 

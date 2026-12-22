@@ -161,13 +161,13 @@ set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_RETIMING ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_ASYNCHRONOUS_SIGNAL_PIPELINING ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_REGISTER_DUPLICATION ON
 set_global_assignment -name PHYSICAL_SYNTHESIS_COMBO_LOGIC_FOR_AREA ON
+set_global_assignment -name VERILOG_FILE ../../../../../../../../AES67/litex_soc/build/spibone/gateware/litex_soc_spibone.v
+set_global_assignment -name VERILOG_FILE ../../../../../../../../AES67/litex_soc/build/aes67_bridge/gateware/litex_soc_aes67_bridge.v
 set_global_assignment -name VHDL_FILE ../../../rxdv_link_detector.vhd
 set_global_assignment -name VHDL_FILE ../../../packages/system_cfg_pkg.vhd
 set_global_assignment -name SDC_FILE cyc2.sdc
 set_global_assignment -name VHDL_FILE ../plls/sysclks_altpll_50m_in.vhd
 set_global_assignment -name VERILOG_FILE ../../../mii_rmii/RTL/rmii_phy_if.v
-set_global_assignment -name VERILOG_FILE ../../../../litex_soc/build/spibone/gateware/litex_soc_spibone.v
-set_global_assignment -name VERILOG_FILE ../../../../litex_soc/build/aes67_bridge/gateware/litex_soc_aes67_bridge.v
 set_global_assignment -name VHDL_FILE cyc2top.vhd
 set_global_assignment -name VHDL_FILE ../../../audio_rx/rx_ringbuffer.vhd
 set_global_assignment -name VHDL_FILE ../../../audio_tx/tx_transmitter.vhd

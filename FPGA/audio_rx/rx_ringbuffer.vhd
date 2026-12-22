@@ -51,13 +51,14 @@ entity rx_ringbuffer is
         mute_channels_o   : out std_logic_vector(global_channel_count - 1 downto 0);
 
         -- ===== Simulation backdoor into sample_ram (see SIM_SAMPLE_RAM_BACKDOOR) =====
-        -- Synchronous, byte-wide. Read has 1-cycle latency like the real RAM.
-        -- Tie off / leave open in synthesis.
+        -- Synchronous, one whole sample per address (address = sample position *
+        -- channel count + output channel). Read has 1-cycle latency like the
+        -- real RAM. Tie off / leave open in synthesis.
         dbg_wr_en_i   : in  std_logic := '0';
         dbg_wr_addr_i : in  unsigned(13 downto 0) := (others => '0');
-        dbg_wr_data_i : in  std_logic_vector(7 downto 0) := (others => '0');
+        dbg_wr_data_i : in  std_logic_vector(bytes_per_sample * 8 - 1 downto 0) := (others => '0');
         dbg_rd_addr_i : in  unsigned(13 downto 0) := (others => '0');
-        dbg_rd_data_o : out std_logic_vector(7 downto 0)
+        dbg_rd_data_o : out std_logic_vector(bytes_per_sample * 8 - 1 downto 0)
 	);
 end entity;
 
@@ -74,15 +75,14 @@ architecture Behavioral of rx_ringbuffer is
         return result;
     end function;
 
-    -- Internal slot size: 4 bytes per sample (pad 24-bit to 32-bit) for power-of-2 addressing
-    constant SLOT_BYTES : integer := 4;
-    -- Buffer size = depth * channels * slot_bytes (all must be powers of 2)
-    constant ADDR_BITS : integer := clog2(audio_buffer_sample_depth * global_channel_count * SLOT_BYTES);
+    -- The sample RAM holds one whole sample per word (24 bit for L24), so a
+    -- RAM address is just {sample position, output channel}.
+    constant SAMPLE_BITS     : integer := bytes_per_sample * 8;
+    constant SAMPLE_IDX_BITS : integer := clog2(audio_buffer_sample_depth); -- bits of sample position within buffer
+    constant SAMPLE_SHIFT    : integer := clog2(global_channel_count);      -- bits of output channel within address
+    constant ADDR_BITS       : integer := SAMPLE_IDX_BITS + SAMPLE_SHIFT;
+    -- Buffer size in samples = channels * depth (each rounded up to a power of 2)
     constant AUDIO_BUFFER_LENGTH : integer := 2**ADDR_BITS;
-    -- Stride constants (all must be powers of 2)
-    constant CHANNEL_STRIDE : integer := SLOT_BYTES; -- 4
-    constant SAMPLE_STRIDE  : integer := global_channel_count * SLOT_BYTES;
-    constant SAMPLE_SHIFT   : integer := clog2(SAMPLE_STRIDE); -- log2(SAMPLE_STRIDE) for address computation
     -- Width of an output channel index (channel map entries); at least 1 bit so a
     -- single-channel build still has a valid vector. The config RAM carries one
     -- byte per map entry, so up to 256 output channels are addressable.
@@ -92,12 +92,17 @@ architecture Behavioral of rx_ringbuffer is
         return clog2(global_channel_count);
     end function;
     constant CH_IDX_BITS : integer := f_ch_idx_bits;
-    constant SAMPLE_IDX_BITS : integer := ADDR_BITS - SAMPLE_SHIFT; -- bits of sample index within buffer (= clog2(audio_buffer_sample_depth))
+
+    -- RAM address of the sample at ring position pos for output channel ch
+    function sample_addr(pos : unsigned; ch : natural) return unsigned is
+    begin
+        return shift_left(resize(pos, ADDR_BITS), SAMPLE_SHIFT) + to_unsigned(ch, ADDR_BITS);
+    end function;
 
     type t_s_parsePacket is (s_Idle, s_readHeader, s_prepare, s_readSampleData_wait, s_readSampleData, s_End);
     signal packetParserState : t_s_parsePacket := s_Idle;
 
-    type t_sample_ram is array (0 to AUDIO_BUFFER_LENGTH - 1) of std_logic_vector(7 downto 0);
+    type t_sample_ram is array (0 to AUDIO_BUFFER_LENGTH - 1) of std_logic_vector(SAMPLE_BITS - 1 downto 0);
     -- Stream config RAM: 32 bytes per slot, max_streams slots (rounded up to a
     -- power of two; at least one slot).
     constant CFG_ADDR_BITS : integer := 5 + clog2(max_streams);
@@ -135,18 +140,18 @@ architecture Behavioral of rx_ringbuffer is
     signal stream_rd_data : std_logic_vector(7 downto 0) := (others => '0'); -- RAM output register
     signal stream_rd_data_r : std_logic_vector(7 downto 0) := (others => '0'); -- Pipeline register for comparison
 
-    -- Read pointer: derived from media_clock to maintain fixed offset from write pointer
-    signal sample_rd_ptr_latch : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
-    signal sample_rd_ptr : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
+    -- Read pointer (sample position): derived from media_clock to maintain fixed offset from write pointer
+    signal sample_rd_ptr_latch : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
+    signal sample_rd_ptr : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
 
 
     -- Synchronous read port for sample_ram
     signal sample_rd_addr : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
-    signal sample_rd_data : std_logic_vector(7 downto 0) := (others => '0');
+    signal sample_rd_data : std_logic_vector(SAMPLE_BITS - 1 downto 0) := (others => '0');
 
     -- Write port signals for sample_ram
     signal sample_wr_addr : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
-    signal sample_wr_data : std_logic_vector(7 downto 0) := (others => '0');
+    signal sample_wr_data : std_logic_vector(SAMPLE_BITS - 1 downto 0) := (others => '0');
     signal sample_wr_en   : std_logic := '0';
 
     signal packet_ready_i_sync1 : std_logic := '0';
@@ -154,16 +159,17 @@ architecture Behavioral of rx_ringbuffer is
     signal packet_ready_i_sync3 : std_logic := '0'; -- 3rd stage: toggle change detection
     signal zaudio_sync : std_logic := '0';
     signal zbclk : std_logic := '0';
+    -- Parser sample assembly: the packet delivers a sample byte by byte (MSB
+    -- first), the RAM takes it as one word with the last byte.
     signal byte_count_parser : integer range 0 to bytes_per_sample - 1 := 0;
+    signal sample_asm : std_logic_vector(SAMPLE_BITS - 1 downto 0) := (others => '0');
     signal output_next_sample : std_logic := '0';
 
     -- Playout pipeline
     type t_playout_state is (ps_idle, ps_addr, ps_data);
     signal playout_state : t_playout_state := ps_idle;
     signal playout_channel_id : integer range 0 to global_channel_count - 1 := 0;
-    signal playout_byte : integer range 0 to bytes_per_sample - 1 := 0;
-    signal playout_data_latch : std_logic_vector(bytes_per_sample * 8 - 1 downto 0) := (others => '0');
-    signal playout_rd_base : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
+    signal playout_rd_pos : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
 
     signal current_read_channel_index : integer range 0 to 7 := 0;
     signal current_stream_channel_count : integer range 0 to 8 := 0;
@@ -178,10 +184,8 @@ architecture Behavioral of rx_ringbuffer is
     signal current_packet_media_clock : std_logic_vector(31 downto 0) := (others => '0');
     signal current_packet_samples_per_channel : integer range 0 to 255 := 0;
 
-    -- Incremental write address: computed once, then incremented
-    signal wr_addr_current : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
-    -- Base address for current sample (all channels)
-    signal wr_addr_sample_base : unsigned(ADDR_BITS - 1 downto 0) := (others => '0');
+    -- Ring position of the sample (all channels) the parser is currently writing
+    signal wr_sample_pos : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
 
     signal prepare_step : integer range 0 to 15 := 0;
     signal ram_read_wait : std_logic := '0'; -- Extra wait cycle for M10K RAM read latency
@@ -199,27 +203,27 @@ architecture Behavioral of rx_ringbuffer is
     
 
     -- tdm output signals
-    type t_tdm_latch is array (0 to TDM_OUTPUTS - 1) of STD_LOGIC_VECTOR(7 downto 0);
-    signal tdm_byte_latch  : t_tdm_latch := (others => (others => '0')); -- driving the serial output
-    signal tdm_byte_shadow : t_tdm_latch := (others => (others => '0')); -- pre-fetched next byte
+    type t_tdm_latch is array (0 to TDM_OUTPUTS - 1) of STD_LOGIC_VECTOR(SAMPLE_BITS - 1 downto 0);
+    signal tdm_sample_latch  : t_tdm_latch := (others => (others => '0')); -- driving the serial output
+    signal tdm_sample_shadow : t_tdm_latch := (others => (others => '0')); -- pre-fetched sample of the next channel slot
     signal tdm_channel_bit_counter : unsigned(4 downto 0) := (others => '0');
     signal tdm_channel_counter : unsigned(clog2(TDM_CONFIG.tdm_channels)-1 downto 0) := (others => '0');
 
-    type t_tdm_fetch_state is (tfs_idle, tfs_addr_wait, tfs_capture,
-                               tfs_prime_wait, tfs_prime_cap);
+    type t_tdm_fetch_state is (tfs_idle, tfs_addr_wait, tfs_capture);
     signal tdm_fetch_state    : t_tdm_fetch_state := tfs_idle;
     signal tdm_fetch_pin_idx  : integer range 0 to TDM_OUTPUTS := 0;
 
-    signal tdm_byte_in_slot   : unsigned(1 downto 0) := (others => '0');
-    -- Channel that the prefetch is currently building.
+    -- Channel slot (within a pin) that the prefetch is currently building.
     signal tdm_fetch_ch       : unsigned(clog2(TDM_CONFIG.tdm_channels)-1 downto 0) := (others => '0');
-    signal tdm_byte_tick    : std_logic := '0';  -- pulse: start prefetching next byte
+    -- Sample position the prefetch in flight reads from.
+    signal tdm_fetch_pos      : unsigned(SAMPLE_IDX_BITS - 1 downto 0) := (others => '0');
+    -- Output channel of the RAM read in flight (selects its mute bit).
+    signal tdm_fetch_ch_global : integer range 0 to global_channel_count - 1 := 0;
+    signal tdm_fetch_tick   : std_logic := '0';  -- pulse: start prefetching the next channel slot
     signal tdm_commit_tick  : std_logic := '0';  -- pulse: copy shadow -> latch
-    signal tdm_byte_off     : unsigned(1 downto 0) := (others => '0'); -- captured offset for in-flight burst
 
     
     -- Metering
-    constant SAMPLE_BITS : integer := bytes_per_sample * 8;
 
     -- Thresholds for clip/signal detection (signed audio, magnitude only = SAMPLE_BITS-1 wide)
     -- Clip:   0x640000 ≈ -2 dBFS
@@ -260,8 +264,6 @@ begin
 
     process(sys_clk, reset_n)
         variable comp_byte : integer range 0 to 32 := 0;
-        variable wr_sample_pos : unsigned(SAMPLE_IDX_BITS - 1 downto 0);
-        variable v_channel_addr : unsigned(ADDR_BITS - 1 downto 0);
     begin
         if reset_n = '0' then
             eth_read_addr_o <= (others => '0');
@@ -270,8 +272,7 @@ begin
             media_clock_latch <= (others => '0');
             config_ram_read_ptr <= 0;
             packetParserState <= s_Idle;
-            wr_addr_current <= (others => '0');
-            wr_addr_sample_base <= (others => '0');
+            wr_sample_pos <= (others => '0');
             prepare_step <= 0;
             ram_read_wait <= '0';
             channel_map_idx <= 0;
@@ -458,27 +459,15 @@ begin
 
                         when 10 =>
                             -- Latch samples_per_channel, compute write position
+                            -- (ring position of the packet's first sample)
                             current_packet_samples_per_channel <= to_integer(unsigned(stream_rd_data_r));
                             packet_end_index <= to_integer(unsigned(current_packet_length(10 downto 0))) + 14;
-                            wr_sample_pos := unsigned(current_packet_media_clock(SAMPLE_IDX_BITS - 1 downto 0))
+                            wr_sample_pos <= unsigned(current_packet_media_clock(SAMPLE_IDX_BITS - 1 downto 0))
                                            + resize(cached_delay, SAMPLE_IDX_BITS);
-                            wr_addr_sample_base <= wr_sample_pos & to_unsigned(0, SAMPLE_SHIFT);
-                            prepare_step <= 11;
-
-
-                        when 11 => 
-                            
-                            -- Set initial write address: base + channel_map(0) * 4 + 0
-                            -- Linear slot layout: MSB@offset0, mid@1, LSB@2, pad@3.
-                            -- First byte from ETH is the MSB (RFC 3190 L24 big-endian),
-                            -- so we start at offset 0 and increment.
-                            v_channel_addr := wr_addr_sample_base
-                                + resize(channel_map(0) & "00", ADDR_BITS);
-                            wr_addr_current <= v_channel_addr;
                             -- Go through s_readSampleData_wait to absorb the
                             -- 1-cycle eth_ram read latency: addr 54 is being
                             -- registered now, its data is not valid until the
-                            -- cycle after next. Skipping the wait state writes
+                            -- cycle after next. Skipping the wait state takes
                             -- the first payload byte from a stale address and
                             -- shifts every sample by one byte.
                             packetParserState <= s_readSampleData_wait;
@@ -493,7 +482,7 @@ begin
                     end case;
                  when s_readSampleData_wait =>
                     -- Pipeline fill for the 1-cycle eth_ram read latency.
-                    -- prepare_step 11 registered the read address (54) last
+                    -- prepare_step 10 registered the read address (54) last
                     -- cycle, so byte[54] appears at eth_read_data_i next cycle
                     -- (when s_readSampleData first runs). Pre-advance the read
                     -- address to 55 here so the read pointer stays exactly one
@@ -505,45 +494,38 @@ begin
                     if packet_read_index >= packet_end_index then
                         packetParserState <= s_End;
                     else
-                        -- Write current byte to RAM
-                        sample_wr_addr <= wr_addr_current;
-                        sample_wr_data <= eth_read_data_i;
-                        sample_wr_en <= '1';
-
                         -- Advance ETH read: keep eth_read_addr_o one ahead of
                         -- packet_read_index (the wait state primed it to +1).
                         eth_read_addr_o <= to_unsigned(packet_read_index + 2, 11);
                         packet_read_index <= packet_read_index + 1;
 
-                        -- Compute next address incrementally
+                        -- Assemble the sample: the first byte from ETH is the
+                        -- MSB (RFC 3190 L24 big-endian), so shift bytes in
+                        -- from the right.
+                        sample_asm <= sample_asm(SAMPLE_BITS - 9 downto 0) & eth_read_data_i;
+
                         if byte_count_parser < bytes_per_sample - 1 then
                             byte_count_parser <= byte_count_parser + 1;
-                            -- Next byte in same sample: increment by 1.
-                            -- MSB written first at offset 0 → mid@1, LSB@2 (address goes up).
-                            wr_addr_current <= wr_addr_current + 1;
                         else
                             byte_count_parser <= 0;
-                            -- Last byte of this channel's sample is being written:
-                            -- report channel + sample position to the mute tracker.
+                            -- Last byte of this channel's sample: write the
+                            -- whole sample to the mapped output channel ...
+                            sample_wr_addr <= sample_addr(wr_sample_pos,
+                                to_integer(channel_map(current_read_channel_index)));
+                            sample_wr_data <= sample_asm(SAMPLE_BITS - 9 downto 0) & eth_read_data_i;
+                            sample_wr_en <= '1';
+                            -- ... and report channel + sample position to the
+                            -- mute tracker.
                             ch_wr_stb <= '1';
                             ch_wr_ch  <= channel_map(current_read_channel_index);
-                            ch_wr_pos <= wr_addr_sample_base(ADDR_BITS - 1 downto SAMPLE_SHIFT) + 1;
+                            ch_wr_pos <= wr_sample_pos + 1;
                             if current_read_channel_index < current_stream_channel_count - 1 then
                                 current_read_channel_index <= current_read_channel_index + 1;
-                                -- Jump to next channel's MSB byte (offset 0) using cached channel_map
-                                v_channel_addr := wr_addr_sample_base
-                                    + resize(channel_map(current_read_channel_index + 1) & "00", ADDR_BITS);
-                                wr_addr_current <= v_channel_addr;
                             else
                                 current_read_channel_index <= 0;
                                 if current_packet_sample_index < current_packet_samples_per_channel - 1 then
                                     current_packet_sample_index <= current_packet_sample_index + 1;
-                                    -- Next sample: advance base by SAMPLE_STRIDE (64)
-                                    wr_addr_sample_base <= wr_addr_sample_base + to_unsigned(SAMPLE_STRIDE, ADDR_BITS);
-                                    -- Jump to first channel of next sample (MSB byte, offset 0)
-                                    v_channel_addr := wr_addr_sample_base + to_unsigned(SAMPLE_STRIDE, ADDR_BITS)
-                                        + resize(channel_map(0) & "00", ADDR_BITS);
-                                    wr_addr_current <= v_channel_addr;
+                                    wr_sample_pos <= wr_sample_pos + 1;
                                 else
                                     current_packet_sample_index <= 0;
                                     packetParserState <= s_End;
@@ -624,7 +606,7 @@ parellel_out_proc_gen: if (PARALLEL_OUT = true) generate
                 output_next_sample <= '1';
                 -- Derive read pointer directly from media clock (same as write side, but without delay)
                 -- This keeps read-write distance constant at exactly the configured delay
-                sample_rd_ptr <= unsigned(media_clock_i(SAMPLE_IDX_BITS - 1 downto 0)) & to_unsigned(0, SAMPLE_SHIFT);
+                sample_rd_ptr <= unsigned(media_clock_i(SAMPLE_IDX_BITS - 1 downto 0));
             end if;
 
             case playout_state is
@@ -632,33 +614,23 @@ parellel_out_proc_gen: if (PARALLEL_OUT = true) generate
                     if output_next_sample = '1' then
                         playout_state <= ps_addr;
                         playout_channel_id <= 0;
-                        playout_byte <= 0;
-                        playout_rd_base <= sample_rd_ptr;
-                        playout_data_latch <= (others => '0');
-                        -- Present first read address: channel 0, MSB byte
-                        -- Linear slot layout: MSB@offset0, mid@1, LSB@2.
-                        -- channel 0 * 4 + 0 = 0
-                        sample_rd_addr <= sample_rd_ptr;
+                        playout_rd_pos <= sample_rd_ptr;
+                        -- Present first read address: channel 0
+                        sample_rd_addr <= sample_addr(sample_rd_ptr, 0);
                     end if;
 
                 when ps_addr =>
                     playout_state <= ps_data;
 
                 when ps_data =>
-                    -- Capture data
-                    playout_data_latch((bytes_per_sample - 1 - playout_byte)*8 + 7 downto (bytes_per_sample - 1 - playout_byte)*8) <= sample_rd_data;
-                    
-                    if playout_byte = bytes_per_sample - 1 then
-                        -- Full sample assembled: output using last byte directly
+                    -- The RAM delivers the whole sample of this channel
+                    audio_out(((playout_channel_id + 1) * SAMPLE_BITS) - 1 downto playout_channel_id * SAMPLE_BITS)
+                        <= sample_rd_data;
 
-                        audio_out(((playout_channel_id + 1) * (bytes_per_sample * 8)) - 1 downto playout_channel_id * (bytes_per_sample * 8)) 
-                            <= playout_data_latch((bytes_per_sample-1)*8+7 downto 8) & sample_rd_data;
-                        
-                        if (ENABLE_METERING = true) then
-                        -- Metering: clip & signal detection on assembled sample
+                    if (ENABLE_METERING = true) then
+                        -- Metering: clip & signal detection on the sample
                         -- Use variable for combinational abs + compare in same cycle
-                        -- Assemble full sample first, then extract magnitude bits
-                        v_playout_sample := playout_data_latch((bytes_per_sample-1)*8+7 downto 8) & sample_rd_data;
+                        v_playout_sample := sample_rd_data;
                         v_sample_abs := unsigned(v_playout_sample(SAMPLE_BITS - 2 downto 0));
                         if v_playout_sample(SAMPLE_BITS - 1) = '1' then
                             v_sample_abs := not v_sample_abs; -- one's complement ≈ abs (off by 1 LSB, fine for threshold)
@@ -670,32 +642,18 @@ parellel_out_proc_gen: if (PARALLEL_OUT = true) generate
                         if v_sample_abs >= SIGNAL_THRESHOLD then
                             metering_signal_o(playout_channel_id) <= '1';
                         end if;
-
-                        else
-                            metering_clip_o <= (others => '0');
-                            metering_signal_o <= (others => '0');
-                        end if;
-
-
-                        playout_byte <= 0;
-                        playout_data_latch <= (others => '0');
-
-                        if playout_channel_id = global_channel_count - 1 then
-                            -- All channels done
-                            output_next_sample <= '0';
-                            playout_state <= ps_idle;
-                        else
-                            playout_channel_id <= playout_channel_id + 1;
-                            -- Next channel MSB byte: base + (ch+1)*4 + 0
-                            sample_rd_addr <= playout_rd_base
-                                + to_unsigned((playout_channel_id + 1) * CHANNEL_STRIDE, ADDR_BITS);
-                            playout_state <= ps_addr;
-                        end if;
                     else
-                        playout_byte <= playout_byte + 1;
-                        -- Next byte in same channel (address increments: MSB@0 → mid@1 → LSB@2)
-                        sample_rd_addr <= playout_rd_base
-                            + to_unsigned(playout_channel_id * CHANNEL_STRIDE + (playout_byte + 1), ADDR_BITS);
+                        metering_clip_o <= (others => '0');
+                        metering_signal_o <= (others => '0');
+                    end if;
+
+                    if playout_channel_id = global_channel_count - 1 then
+                        -- All channels done
+                        output_next_sample <= '0';
+                        playout_state <= ps_idle;
+                    else
+                        playout_channel_id <= playout_channel_id + 1;
+                        sample_rd_addr <= sample_addr(playout_rd_pos, playout_channel_id + 1);
                         playout_state <= ps_addr;
                     end if;
             end case;
@@ -709,18 +667,18 @@ tdm_out_parallel_proc_gen: if (PARALLEL_OUT = false) generate
     -- Read-pointer latching. media_clock_i must NOT be used combinationally
     -- here: it is derived from the wallclock and steps once per sample right
     -- around the frame boundary (the NCO generating fs/bclk is servo-pulled
-    -- onto it). That step lands between the channel-0 MSB prime (at the fs
-    -- edge) and the channel-0 byte fetches, tearing channel 0's sample apart
-    -- (MSB from sample N, mid/LSB from N+1) -> distortion on the first TDM
-    -- channel whenever signal is present. So: latch the pointer mid-frame
-    -- (falling edge of the 50%-duty frame clock, half a frame away from the
-    -- step) and commit it at the frame-sync edge, so one whole frame reads
-    -- one consistent sample.
+    -- onto it), i.e. in the middle of the reads that belong to one frame:
+    -- channel 0 is prefetched before the frame-sync edge, the other channels
+    -- after it. So: latch the pointer mid-frame (falling edge of the 50%-duty
+    -- frame clock, half a frame away from the step). sample_rd_ptr_latch then
+    -- is the sample of the *next* frame (used to preload its channel 0), and
+    -- it is committed to sample_rd_ptr at the frame-sync edge, so one whole
+    -- frame reads one consistent sample.
     process (sys_clk) begin
         if rising_edge(sys_clk) then
             zfs50_tdm <= audioclocks_i.fsclk_i2s_50;
             if audioclocks_i.fsclk_i2s_50 = '0' and zfs50_tdm = '1' then
-                sample_rd_ptr_latch <= unsigned(media_clock_i(SAMPLE_IDX_BITS - 1 downto 0)) & to_unsigned(0, SAMPLE_SHIFT);
+                sample_rd_ptr_latch <= unsigned(media_clock_i(SAMPLE_IDX_BITS - 1 downto 0));
             elsif audioclocks_i.fsclk_i2s_tdm = '1' and zaudio_sync = '0' then
                 sample_rd_ptr <= sample_rd_ptr_latch;
             end if;
@@ -728,28 +686,27 @@ tdm_out_parallel_proc_gen: if (PARALLEL_OUT = false) generate
     end process;
 
 
-    -- Counters and ticks.
-    --   tdm_byte_tick at bit_counter(2:0) = 0 -> start prefetch of the byte
-    --     that will be shifted out on the next byte boundary.
-    --   tdm_commit_tick at bit_counter(2:0) = 7 -> copy shadow -> latch so
-    --     the next bclk edge starts shifting the new byte (MSB first).
+    -- Counters and ticks. A channel slot is 32 bclk cycles: the sample MSB
+    -- first, padded with zeros.
+    --   tdm_fetch_tick in the middle of a slot (bit_counter = 15) -> start
+    --     prefetching the samples of the following channel slot.
+    --   tdm_commit_tick at the end of a slot (bit_counter = 31) -> copy
+    --     shadow -> latch so the next bclk edge starts shifting the new
+    --     sample.
     tdm_out_ctrl_proc: process (sys_clk)
     begin
         if rising_edge(sys_clk) then
-            tdm_byte_tick   <= '0';
+            tdm_fetch_tick  <= '0';
             tdm_commit_tick <= '0';
             if (audioclocks_i.bclk = '1' and zbclk = '0') then
                 tdm_channel_bit_counter <= tdm_channel_bit_counter + 1;
 
-                if tdm_channel_bit_counter(2 downto 0) = "000" then
-                    tdm_byte_tick <= '1';
-                end if;
-
-                if tdm_channel_bit_counter(2 downto 0) = "111" then
-                    tdm_commit_tick <= '1';
+                if tdm_channel_bit_counter = to_unsigned(15, tdm_channel_bit_counter'length) then
+                    tdm_fetch_tick <= '1';
                 end if;
 
                 if tdm_channel_bit_counter = to_unsigned(31, tdm_channel_bit_counter'length) then
+                    tdm_commit_tick <= '1';
                     tdm_channel_counter <= tdm_channel_counter + 1;
                 end if;
             end if;
@@ -760,57 +717,46 @@ tdm_out_parallel_proc_gen: if (PARALLEL_OUT = false) generate
         end if;
     end process;
 
-    -- Prefetch FSM. On tdm_byte_tick we walk through all TDM_OUTPUTS pins and
-    -- read one byte each (RAM offset = tdm_byte_off, same for every pin) into
-    -- tdm_byte_shadow. On tdm_commit_tick we copy shadow -> latch atomically.
+    -- Sample fetch FSM. The RAM delivers a whole sample per read, so every
+    -- channel slot needs exactly one read per pin.
     --
-    -- Pipeline phase: the shifter consumes one byte per 8 bclk cycles. The
-    -- byte_tick at bit_counter=0 starts the prefetch for the byte that will
-    -- be shifted out starting at the *next* byte boundary (bit_counter=8).
-    -- Commit at bit_counter=7 swaps the latch right before that edge.
+    -- On tdm_fetch_tick, half-way through channel slot c, the samples of the
+    -- following slot are read for all TDM_OUTPUTS pins into
+    -- tdm_sample_shadow; the commit at the end of slot c copies shadow ->
+    -- latch atomically for all pins.
     --
-    -- byte_in_slot is initialised to 3 so that the *first* byte_tick after
-    -- frame sync wraps to 0. byte_in_slot tracks the byte currently on the
-    -- wire, so the prefetch must read one byte ahead: with the linear RAM
-    -- slot layout (offset 0=MSB, 1=mid, 2=LSB, 3=pad) the RAM offset is
-    -- byte_in_slot + 1 (the +1 in the address computations below). The wire
-    -- then carries MSB, mid, LSB, pad in time order, matching the datasheet.
+    -- The slot following the last one of a frame is channel 0 of the next
+    -- frame: it is preloaded from the next sample (sample_rd_ptr_latch) and
+    -- committed at the frame boundary, so every pin has its channel 0 on the
+    -- wire with the first bit clock of the frame, however many pins there
+    -- are. The frame-sync edge commits as well as the commit tick: both
+    -- normally fall together, and after a frame clock realignment the
+    -- frame-sync edge is the one that counts.
+    --
+    -- A muted (underrun) channel is replaced by zeros at capture time.
     tdm_fetch_proc: process(sys_clk)
         variable v_ch_global : integer range 0 to global_channel_count - 1;
-
-        variable v_mute_ch   : integer range 0 to global_channel_count - 1;
-        variable v_next_byte_in_slot : unsigned(1 downto 0);
-        variable v_next_ch           : unsigned(clog2(TDM_CONFIG.tdm_channels)-1 downto 0);
-        variable v_off               : unsigned(1 downto 0);
+        variable v_next_ch   : unsigned(clog2(TDM_CONFIG.tdm_channels)-1 downto 0);
+        variable v_pos       : unsigned(SAMPLE_IDX_BITS - 1 downto 0);
     begin
         if rising_edge(sys_clk) then
             case tdm_fetch_state is
                 when tfs_idle =>
-                    if tdm_byte_tick = '1' then
-                        if tdm_byte_in_slot = to_unsigned(3, 2) then
-                            v_next_byte_in_slot := (others => '0');
-                            v_next_ch := tdm_fetch_ch + 1;
+                    if tdm_fetch_tick = '1' then
+                        if to_integer(tdm_channel_counter) = TDM_CONFIG.tdm_channels - 1 then
+                            -- last slot of the frame: preload channel 0 of the next frame
+                            v_next_ch := (others => '0');
+                            v_pos     := sample_rd_ptr_latch;
                         else
-                            v_next_byte_in_slot := tdm_byte_in_slot + 1;
-                            v_next_ch := tdm_fetch_ch;
+                            v_next_ch := tdm_channel_counter + 1;
+                            v_pos     := sample_rd_ptr;
                         end if;
-                        tdm_byte_in_slot <= v_next_byte_in_slot;
-                        tdm_fetch_ch     <= v_next_ch;
-                        -- RAM byte offset = position in slot + 1 (prefetch
-                        -- runs one byte ahead of the wire, see header comment).
-                        v_off := v_next_byte_in_slot;
-                        tdm_byte_off <= v_off;
-
+                        tdm_fetch_ch      <= v_next_ch;
+                        tdm_fetch_pos     <= v_pos;
                         tdm_fetch_pin_idx <= 0;
                         v_ch_global := 0 * TDM_CONFIG.tdm_channels + to_integer(v_next_ch);
-                        if v_off = 3 then
-                            v_mute_ch := (v_ch_global + 1) mod global_channel_count;
-                        else
-                            v_mute_ch := v_ch_global;
-                        end if;
-                        sample_rd_addr <= sample_rd_ptr
-                            + to_unsigned(v_ch_global * CHANNEL_STRIDE, ADDR_BITS)
-                            + resize(v_off, ADDR_BITS) + 1;
+                        tdm_fetch_ch_global <= v_ch_global;
+                        sample_rd_addr <= sample_addr(v_pos, v_ch_global);
                         tdm_fetch_state <= tfs_addr_wait;
                     end if;
 
@@ -818,76 +764,38 @@ tdm_out_parallel_proc_gen: if (PARALLEL_OUT = false) generate
                     tdm_fetch_state <= tfs_capture;
 
                 when tfs_capture =>
-                    tdm_byte_shadow(tdm_fetch_pin_idx) <= sample_rd_data;
-                    if (mute_channels(v_mute_ch) = '1') then
-                        tdm_byte_shadow(tdm_fetch_pin_idx) <= (others => '0');
+                    tdm_sample_shadow(tdm_fetch_pin_idx) <= sample_rd_data;
+                    if (mute_channels(tdm_fetch_ch_global) = '1') then
+                        tdm_sample_shadow(tdm_fetch_pin_idx) <= (others => '0');
                     end if;
                     if tdm_fetch_pin_idx = TDM_OUTPUTS - 1 then
                         tdm_fetch_state <= tfs_idle;
                     else
                         tdm_fetch_pin_idx <= tdm_fetch_pin_idx + 1;
                         v_ch_global := (tdm_fetch_pin_idx + 1) * TDM_CONFIG.tdm_channels + to_integer(tdm_fetch_ch);
-                        if tdm_byte_off = 3 then
-                            v_mute_ch := (v_ch_global + 1) mod global_channel_count;
-                        else
-                            v_mute_ch := v_ch_global;
-                        end if;
-                        -- Same +1 as the pin-0 fetch in tfs_idle: the prefetch
-                        -- bookkeeping lags one byte behind the wire, so the RAM
-                        -- offset is byte_in_slot + 1. Same offset for every pin.
-                        sample_rd_addr <= sample_rd_ptr
-                            + to_unsigned(v_ch_global * CHANNEL_STRIDE, ADDR_BITS)
-                            + resize(tdm_byte_off, ADDR_BITS) + 1;
+                        tdm_fetch_ch_global <= v_ch_global;
+                        sample_rd_addr <= sample_addr(tdm_fetch_pos, v_ch_global);
                         tdm_fetch_state <= tfs_addr_wait;
-                    end if;
-
-
-                when tfs_prime_wait =>
-                    tdm_fetch_state <= tfs_prime_cap;
-
-                when tfs_prime_cap =>
-                    tdm_byte_latch(tdm_fetch_pin_idx) <= sample_rd_data;
-                    if (mute_channels(v_mute_ch) = '1') then
-                        tdm_byte_latch(tdm_fetch_pin_idx) <= (others => '0');
-                    end if;
-                    if tdm_fetch_pin_idx = TDM_OUTPUTS - 1 then
-                        tdm_fetch_state <= tfs_idle;
-                    else
-                        tdm_fetch_pin_idx <= tdm_fetch_pin_idx + 1;
-                        v_ch_global := (tdm_fetch_pin_idx + 1) * TDM_CONFIG.tdm_channels + 0;
-                        v_mute_ch   := v_ch_global; -- prime reads offset 0, no carry
-                        sample_rd_addr <= sample_rd_ptr_latch
-                            + to_unsigned(v_ch_global * CHANNEL_STRIDE, ADDR_BITS);
-                        tdm_fetch_state <= tfs_prime_wait;
                     end if;
             end case;
 
             if tdm_commit_tick = '1'
-               and not (audioclocks_i.fsclk_i2s_tdm = '1' and zaudio_sync = '0') then
-                tdm_byte_latch <= tdm_byte_shadow;
-            end if;
-
-            if (audioclocks_i.fsclk_i2s_tdm = '1' and zaudio_sync = '0') then
-                tdm_byte_in_slot  <= to_unsigned(3, 2);
-                tdm_fetch_ch      <= (others => '1');
-                tdm_fetch_pin_idx <= 0;
-                v_ch_global       := 0; -- prime reads pin 0 / channel 0
-                v_mute_ch         := 0;
-                -- ch0, offset 0 (MSB). Read the latch directly: sample_rd_ptr
-                -- is committed from it in this same cycle and would still
-                -- hold the previous frame's pointer here.
-                sample_rd_addr    <= sample_rd_ptr_latch;
-                tdm_fetch_state   <= tfs_prime_wait;
+               or (audioclocks_i.fsclk_i2s_tdm = '1' and zaudio_sync = '0') then
+                tdm_sample_latch <= tdm_sample_shadow;
             end if;
         end if;
     end process;
 
-    -- Serial output: shift MSB-first out of each latched byte.
+    -- Serial output: the sample MSB-first, then zeros up to the 32 bit slot.
     tdmoutgen : for i in 0 to TDM_OUTPUTS - 1 generate
             process (audioclocks_i.bclk)
             begin
                 if (rising_edge(audioclocks_i.bclk) and TDM_CONFIG.data_is_valid_on_rising_bclk_edge = true) or (falling_edge(audioclocks_i.bclk) and TDM_CONFIG.data_is_valid_on_rising_bclk_edge = false) then
-                tdm_out(i) <= tdm_byte_latch(i)(7 - to_integer(tdm_channel_bit_counter(2 downto 0)));
+                    if to_integer(tdm_channel_bit_counter) < SAMPLE_BITS then
+                        tdm_out(i) <= tdm_sample_latch(i)(SAMPLE_BITS - 1 - to_integer(tdm_channel_bit_counter));
+                    else
+                        tdm_out(i) <= '0';
+                    end if;
                 end if;
             end process;
 

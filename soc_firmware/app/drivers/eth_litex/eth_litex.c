@@ -270,7 +270,7 @@ int eth_litex_write_tx_stream_config(const struct device *dev,
 		return -EINVAL;
 	}
 
-	uint8_t buf[20];
+	uint8_t buf[28];
 	const uint8_t *ip = (const uint8_t *)&dst_ip->s_addr;
 
 	memset(buf, 0, sizeof(buf));
@@ -293,13 +293,34 @@ int eth_litex_write_tx_stream_config(const struct device *dev,
 	buf[18] = (ssrc >> 8) & 0xFF;
 	buf[19] = ssrc & 0xFF;
 
-	/* Write all 20 bytes to the TX stream config RAM.
-	 * The FPGA-side StreamConfigRAM computes the actual RAM address
-	 * from stream_id (byte 0), so we write to Wishbone offset 0..19. */
-	uint16_t base_addr = (uint16_t)stream_id * STREAM_CFG_SLOT_BYTES;
-	for (uint8_t i = 0; i < 20; i++) {
-		stream_cfg_write_byte(TX_STREAM_CFG_BASE, base_addr + i, buf[i]);
+	/* Bytes 20-25: destination MAC, bytes 26-27: destination UDP port
+	 * (big-endian). The FPGA sends both exactly as written. A multicast
+	 * group maps onto its Ethernet group MAC 01:00:5E + low 23 bits of
+	 * the IP (RFC 1112); a unicast destination would need the resolved
+	 * next-hop MAC, which is not supported (MAC stays all zero). */
+	if ((ip[0] & 0xF0) == 0xE0) {
+		buf[20] = 0x01;
+		buf[21] = 0x00;
+		buf[22] = 0x5E;
+		buf[23] = ip[1] & 0x7F;
+		buf[24] = ip[2];
+		buf[25] = ip[3];
 	}
+	buf[26] = AES67_TX_RTP_PORT >> 8;
+	buf[27] = AES67_TX_RTP_PORT & 0xFF;
+
+	/* Write all bytes to the stream's slot of the TX stream config RAM.
+	 * Byte 6 (samples per packet) switches the stream on (>= 5) or off
+	 * (0): it is written first as 0 and last as its value, so the FPGA
+	 * never sends from a half-written slot. */
+	uint16_t base_addr = (uint16_t)stream_id * STREAM_CFG_SLOT_BYTES;
+	stream_cfg_write_byte(TX_STREAM_CFG_BASE, base_addr + 6, 0);
+	for (uint8_t i = 0; i < sizeof(buf); i++) {
+		if (i != 6) {
+			stream_cfg_write_byte(TX_STREAM_CFG_BASE, base_addr + i, buf[i]);
+		}
+	}
+	stream_cfg_write_byte(TX_STREAM_CFG_BASE, base_addr + 6, buf[6]);
 
 	LOG_DBG("TX stream %u configured: ip=%u.%u.%u.%u ch=%u spp=%u ssrc=0x%08x",
 		stream_id, ip[0], ip[1], ip[2], ip[3],
